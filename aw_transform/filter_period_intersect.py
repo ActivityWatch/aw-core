@@ -34,10 +34,21 @@ def _intersecting_eventpairs(
     events2.sort(key=lambda e: e.timestamp)
     e1_i = 0
     e2_i = 0
+    # First event in events2 that can still intersect events1[e1_i] or a later
+    # event. events1 may overlap itself, so a later event can start inside an
+    # events2 period that an earlier, longer event was walked past: each event
+    # scans events2 from here instead of continuing from e2_i.
+    window_start = 0
     # Start of the part of events1[e1_i] that has not been yielded yet, so that
     # overlapping events in events2 don't yield the same time twice.
     yielded_until = None
-    while e1_i < len(events1) and e2_i < len(events2):
+    while e1_i < len(events1) and window_start < len(events2):
+        if e2_i == len(events2):
+            # No events2 left for this event, but the next one can start earlier
+            e1_i += 1
+            e2_i = window_start
+            yielded_until = None
+            continue
         e1 = events1[e1_i]
         e2 = events2[e2_i]
         e1_p = _get_event_period(e1)
@@ -51,6 +62,7 @@ def _intersecting_eventpairs(
             yield (e1, e2, ip)
             if e1_p.end <= e2_p.end:
                 e1_i += 1
+                e2_i = window_start
                 yielded_until = None
             else:
                 e2_i += 1
@@ -60,14 +72,20 @@ def _intersecting_eventpairs(
             if e1_p.end <= e2_p.start:
                 # Event ended before filter event started
                 e1_i += 1
+                e2_i = window_start
                 yielded_until = None
             elif e2_p.end <= e1_p.start:
-                # Event started after filter event ended
+                # Event started after filter event ended. events1 is sorted by
+                # start, so an events2 period ending before this event starts
+                # can't intersect any later event either.
+                if e2_i == window_start and e2_p.end < e1.timestamp:
+                    window_start += 1
                 e2_i += 1
             else:
                 logger.error("Should be unreachable, skipping period")
                 e1_i += 1
-                e2_i += 1
+                e2_i = window_start
+                yielded_until = None
 
 
 def filter_period_intersect(
@@ -99,10 +117,14 @@ def filter_period_intersect(
     events = sorted(e for e in events if e.duration >= zero)
     filterevents = sorted(e for e in filterevents if e.duration >= zero)
 
-    return [
-        _replace_event_period(e1, ip)
-        for (e1, _, ip) in _intersecting_eventpairs(events, filterevents)
-    ]
+    # Parts of overlapping events are yielded per event; put them back in time order
+    return sorted(
+        (
+            _replace_event_period(e1, ip)
+            for (e1, _, ip) in _intersecting_eventpairs(events, filterevents)
+        ),
+        key=lambda e: e.timestamp,
+    )
 
 
 def period_union(events1: List[Event], events2: List[Event]) -> List[Event]:

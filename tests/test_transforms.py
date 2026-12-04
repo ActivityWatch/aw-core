@@ -223,6 +223,85 @@ def test_filter_period_intersect_overlapping_filters():
         ]
 
 
+def test_filter_period_intersect_overlapping_events():
+    """An event nested in a longer one is kept after the longer one ran past a
+    filter event (ActivityWatch/aw-core#210, item 2)."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def ev(start, duration, title):
+        return Event(
+            timestamp=now + start * td1s,
+            duration=duration * td1s,
+            data={"title": title},
+        )
+
+    def summary(events):
+        return [
+            ((e.timestamp - now) / td1s, e.duration / td1s, e.data["title"])
+            for e in events
+        ]
+
+    # The issue's repro
+    res = filter_period_intersect(
+        [ev(0, 10, "long"), ev(2, 2, "short")], [ev(0, 3, ""), ev(5, 5, "")]
+    )
+    assert summary(res) == [(0, 3, "long"), (2, 1, "short"), (5, 5, "long")]
+
+    # Unsorted overlapping events, like concat() of two buckets
+    res = filter_period_intersect(
+        [ev(0, 4, "a"), ev(10, 10, "a"), ev(2, 10, "b"), ev(13, 1, "b")],
+        [ev(1, 2, ""), ev(5, 6, ""), ev(12, 3, "")],
+    )
+    assert summary(res) == [
+        (1, 2, "a"),
+        (2, 1, "b"),
+        (5, 6, "b"),
+        (10, 1, "a"),
+        (12, 3, "a"),
+        (13, 1, "b"),
+    ]
+
+
+def test_filter_period_intersect_overlapping_events_randomized():
+    """Each event keeps exactly the seconds covered by the filter events."""
+    import random
+
+    rng = random.Random(210)
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def sec(t):
+        return int((t - now) / td1s)
+
+    for _ in range(2000):
+        events = [
+            Event(
+                timestamp=now + rng.randrange(30) * td1s,
+                duration=rng.randrange(1, 16) * td1s,
+                data={"i": i},
+            )
+            for i in range(rng.randrange(1, 7))
+        ]
+        filters = [
+            Event(
+                timestamp=now + rng.randrange(30) * td1s,
+                duration=rng.randrange(1, 11) * td1s,
+            )
+            for _ in range(rng.randrange(1, 7))
+        ]
+        covered = {
+            t
+            for f in filters
+            for t in range(sec(f.timestamp), sec(f.timestamp + f.duration))
+        }
+        res = filter_period_intersect(events, filters)
+        for e in events:
+            span = set(range(sec(e.timestamp), sec(e.timestamp + e.duration)))
+            got = sum(r.duration / td1s for r in res if r.data["i"] == e.data["i"])
+            assert got == len(covered & span), (events, filters, res)
+
+
 def test_filter_period_intersect_zero_duration():
     """Zero-duration events within a filter event are kept, boundaries included."""
     now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
