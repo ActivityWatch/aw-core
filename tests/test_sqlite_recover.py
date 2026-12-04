@@ -527,6 +527,40 @@ def test_python_fallback_loses_only_the_damaged_page(tmp_path, monkeypatch):
     assert _recovered_events(path) == 2000 - rows_on_leaf
 
 
+def test_python_fallback_keeps_nonpositive_rowids(tmp_path):
+    """Damage must not discard readable zero/negative ids or signed boundaries."""
+    from aw_datastore.storages import sqlite_recover
+
+    source = str(tmp_path / "source.db")
+    dest = str(tmp_path / "recovered.db")
+    ids = [-(2**63), *range(-1000, 1000), 2**63 - 1]
+    con = sqlite3.connect(source)
+    con.execute("CREATE TABLE readable (id INTEGER PRIMARY KEY, payload TEXT)")
+    con.executemany(
+        "INSERT INTO readable VALUES (?, ?)",
+        ((key, "readable-row" * 10) for key in ids),
+    )
+    con.commit()
+    con.close()
+    leaves = _pages(source, 13, b"readable-row")
+    leaf = leaves[len(leaves) // 4]
+    with open(source, "rb") as fh:
+        fh.seek(leaf * _PAGE + 3)
+        lost = int.from_bytes(fh.read(2), "big")
+    _damage(source, leaf * _PAGE, b"\xff" * 64)
+    assert not is_sqlite_healthy(source)
+
+    assert sqlite_recover._recover_with_python(source, dest)
+    assert is_sqlite_healthy(dest)
+    con = sqlite3.connect(dest)
+    try:
+        recovered = {row[0] for row in con.execute("SELECT id FROM readable")}
+    finally:
+        con.close()
+    assert {-(2**63), -1, 0, 1, 2**63 - 1} <= recovered
+    assert len(recovered) == len(ids) - lost
+
+
 def test_python_fallback_finds_every_page_between_damaged_ones(tmp_path, monkeypatch):
     """Widely spaced ids: each healthy page must be found, not probed for."""
     from aw_datastore.storages import sqlite_recover

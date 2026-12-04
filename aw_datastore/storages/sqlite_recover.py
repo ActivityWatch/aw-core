@@ -467,7 +467,7 @@ def _copy_rows_around_damage(
             con.close()
 
     copied = skips = 0
-    key = 1
+    key = -_MAX_ROWID - 1
     starts: list[int] | None = None
 
     def save(row) -> None:
