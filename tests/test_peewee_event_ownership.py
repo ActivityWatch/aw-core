@@ -81,15 +81,34 @@ def test_same_bucket_updates_and_idless_inserts_still_work(storage, batch):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_nonexistent_explicit_id_remains_a_noop(storage, batch):
+def test_nonexistent_explicit_id_is_stored(storage, batch):
     missing = event("missing", 123456)
     if batch:
         storage.insert_many("source", [missing, event("new")])
-        assert storage.get_eventcount("source") == 1
+        assert storage.get_eventcount("source") == 2
     else:
         assert storage.insert_one("source", missing) is missing
-        assert storage.get_eventcount("source") == 0
-    assert storage.get_event("source", missing.id) is None
+        assert storage.get_eventcount("source") == 1
+    assert missing.id == 123456
+    assert storage.get_event("source", 123456).data == {"label": "missing"}
+    assert storage.get_eventcount("destination") == 0
+    # Later events still get an id of their own.
+    later = storage.insert_one("source", event("later"))
+    assert later.id not in (None, 123456)
+
+
+def test_deleted_event_can_be_stored_again(storage):
+    original = storage.insert_one("source", event("original"))
+    assert storage.delete("source", original.id)
+    storage.insert_one("source", event("original", original.id))
+    assert storage.get_event("source", original.id).data == {"label": "original"}
+    assert storage.get_eventcount("source") == 1
+
+
+def test_resaving_an_unchanged_event_does_not_insert(storage):
+    original = storage.insert_one("source", event("original"))
+    storage.insert_one("source", event("original", original.id))
+    assert storage.get_eventcount("source") == 1
 
 
 @pytest.mark.parametrize("batch", [False, True])

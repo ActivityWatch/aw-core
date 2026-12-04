@@ -351,7 +351,10 @@ class PeeweeStorage(AbstractStorage):
         with self.db.atomic("IMMEDIATE"):
             self._check_event_bucket(bucket_id, event)
             e = EventModel.from_event(self.bucket_keys[bucket_id], event)
-            e.save()
+            # With an id set, save() is an UPDATE. It matches nothing if the event
+            # was deleted or comes from another database, so insert it instead.
+            if not e.save():
+                e.save(force_insert=True)
             event.id = e.id
         return event
 
