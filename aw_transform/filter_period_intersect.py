@@ -117,6 +117,20 @@ def filter_period_intersect(
     events = sorted(e for e in events if e.duration >= zero)
     filterevents = sorted(e for e in filterevents if e.duration >= zero)
 
+    # A positive-duration filter contained in an earlier one adds no coverage.
+    # Drop it once, rather than rescanning it for every overlapping source event.
+    # Keep point filters: they can yield zero-duration slices at boundaries.
+    irredundant_filters = []
+    covered_until = None
+    for event in filterevents:
+        end = event.timestamp + event.duration
+        if event.duration == zero:
+            irredundant_filters.append(event)
+        elif covered_until is None or end > covered_until:
+            irredundant_filters.append(event)
+            covered_until = end
+    filterevents = irredundant_filters
+
     # Parts of overlapping events are yielded per event; put them back in time order
     return sorted(
         (

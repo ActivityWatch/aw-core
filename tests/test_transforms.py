@@ -302,6 +302,33 @@ def test_filter_period_intersect_overlapping_events_randomized():
             assert got == len(covered & span), (events, filters, res)
 
 
+def test_filter_period_intersect_redundant_filters_scale(monkeypatch):
+    """Nested filters must not be rescanned for every overlapping source."""
+    from timeslot import Timeslot
+
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+    n = 300
+    events = [Event(timestamp=now + i * td1s, duration=3 * n * td1s) for i in range(n)]
+    filters = [Event(timestamp=now, duration=2 * n * td1s)] + [
+        Event(timestamp=now + i * td1s, duration=td1s) for i in range(1, n)
+    ]
+    comparisons = 0
+    intersection = Timeslot.intersection
+
+    def counted_intersection(self, other):
+        nonlocal comparisons
+        comparisons += 1
+        return intersection(self, other)
+
+    monkeypatch.setattr(Timeslot, "intersection", counted_intersection)
+    result = filter_period_intersect(events, filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now + i * td1s, (2 * n - i) * td1s) for i in range(n)
+    ]
+    assert comparisons <= 2 * n
+
+
 def test_filter_period_intersect_zero_duration():
     """Zero-duration events within a filter event are kept, boundaries included."""
     now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
@@ -312,6 +339,27 @@ def test_filter_period_intersect_zero_duration():
         assert filter_period_intersect(to_filter, filter_with) == (
             to_filter if kept else []
         )
+
+
+def test_filter_period_intersect_nested_and_point_filters():
+    """Removing redundant filters preserves point slices and inclusive edges."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def ev(start, duration):
+        return Event(timestamp=now + start * td1s, duration=duration * td1s)
+
+    filters = [ev(0, 6), ev(2, 2), ev(6, 0), ev(8, 0)]
+    result = filter_period_intersect([ev(0, 10)], filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now, 6 * td1s),
+        (now + 6 * td1s, 0 * td1s),
+        (now + 8 * td1s, 0 * td1s),
+    ]
+    for offset in [0, 2, 4, 6, 8]:
+        point = ev(offset, 0)
+        assert filter_period_intersect([point], filters) == [point]
+    assert filter_period_intersect([ev(7, 0)], filters) == []
 
 
 def test_period_union_does_not_modify_inputs():
