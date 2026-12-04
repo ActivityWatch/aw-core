@@ -525,3 +525,31 @@ def test_python_fallback_loses_only_the_damaged_page(tmp_path, monkeypatch):
         rows_on_leaf = int.from_bytes(fh.read(2), "big")
     _damage(path, leaf * _PAGE, b"\xff" * 64)
     assert _recovered_events(path) == 2000 - rows_on_leaf
+
+
+def test_python_fallback_finds_every_page_between_damaged_ones(tmp_path, monkeypatch):
+    """Widely spaced ids: each healthy page must be found, not probed for."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE eventmodel SET id = -id")
+    con.execute("UPDATE eventmodel SET id = -id * 1000")
+    con.commit()
+    con.execute("VACUUM")
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+    leaves = _event_leaves(path)
+    lost = 0
+    with open(path, "rb") as fh:
+        data = fh.read()
+    # Isolated healthy pages inside a long damaged range.
+    for i in set(range(1, 21)) - {4, 7, 12}:
+        leaf = leaves[i]
+        lost += int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        _damage(path, leaf * _PAGE, b"\xff" * 64)
+    for index_leaf in _pages(path, 10, b"")[2:]:
+        _damage(path, index_leaf * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) == 2000 - lost

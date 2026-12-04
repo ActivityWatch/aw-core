@@ -20,6 +20,7 @@ Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import os
 import shutil
@@ -304,7 +305,10 @@ def _ident(name: str) -> str:
 
 
 def _open_ro(path: str) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # Keep rows with damaged text, in a form the server can read back.
+    con.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
+    return con
 
 
 def _recover_with_python(src: str, dest: str) -> bool:
@@ -394,9 +398,51 @@ def _copy_table_rows(src: str, dest_con: sqlite3.Connection, table: str) -> int:
 
 
 _MAX_ROWID = 2**63 - 1
-# Unreadable rowids to step over one at a time before searching for the far
-# side of the damage. Covers many damaged leaf pages of densely numbered rows.
-_LINEAR_SKIPS = 4096
+# Unreadable rowids to step over one at a time before jumping to the next page.
+# Lets the walk resume on the same page when only one row is unreadable.
+_LINEAR_SKIPS = 256
+
+
+def _varint(buf: bytes) -> int:
+    """Decode the 1-9 byte SQLite varint at the start of ``buf`` as a signed integer."""
+    value = 0
+    for i in range(9):
+        byte = buf[i]
+        if i == 8:
+            value = (value << 8) | byte
+        else:
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                break
+    return value - 2**64 if value >= 2**63 else value
+
+
+def _page_start_rowids(path: str) -> list[int]:
+    """Rowids at which some table leaf page may start, sorted.
+
+    Read from the separator keys in the interior table b-tree pages of the
+    database and its WAL. Entries of other tables are included and harmless.
+    """
+    starts: set[int] = set()
+    with open(path, "rb") as fh:
+        size = int.from_bytes(fh.read(18)[16:18], "big")
+    size = 65536 if size == 1 else size
+    if size < 512:
+        return []
+    for name, offset, gap in ((path, 0, 0), (path + "-wal", 32, 24)):
+        if not os.path.exists(name):
+            continue
+        with open(name, "rb") as fh:
+            fh.seek(offset)
+            while len(frame := fh.read(gap + size)) == gap + size:
+                page = frame[gap:]
+                if page[0] != 5:  # interior table b-tree page
+                    continue
+                cells = int.from_bytes(page[3:5], "big")
+                for i in range(min(cells, (size - 12) // 2)):
+                    at = int.from_bytes(page[12 + 2 * i : 14 + 2 * i], "big")
+                    starts.add(_varint(page[at + 4 : at + 13].ljust(9, b"\0")) + 1)
+    return sorted(starts)
 
 
 def _copy_rows_around_damage(
@@ -420,15 +466,9 @@ def _copy_rows_around_damage(
         finally:
             con.close()
 
-    def readable(key: int) -> bool:
-        try:
-            first_row(key)
-            return True
-        except sqlite3.Error:
-            return False
-
     copied = skips = 0
     key = 1
+    starts: list[int] | None = None
 
     def save(row) -> None:
         nonlocal copied, key, skips
@@ -445,8 +485,8 @@ def _copy_rows_around_damage(
             for row in con.execute(select, (key,)):
                 save(row)
             break
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            logger.debug("Reading %s at rowid %s failed: %s", ident, key, exc)
         finally:
             con.close()
         try:
@@ -462,20 +502,12 @@ def _copy_rows_around_damage(
         if skips < _LINEAR_SKIPS:
             key += 1
             continue
-        # Widen until a read works, then narrow to where reads start working.
-        bad, step = key, 1
-        while bad + step <= _MAX_ROWID and not readable(bad + step):
-            bad, step = bad + step, step * 2
-        good = bad + step
-        if good > _MAX_ROWID:
+        if starts is None:
+            starts = _page_start_rowids(src)
+        i = bisect.bisect_right(starts, key)
+        if i == len(starts):
             break
-        while good - bad > 1:
-            mid = (bad + good) // 2
-            if readable(mid):
-                good = mid
-            else:
-                bad = mid
-        key = good
+        key = starts[i]
     dest_con.commit()
     return copied
 
