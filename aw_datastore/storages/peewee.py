@@ -351,7 +351,13 @@ class PeeweeStorage(AbstractStorage):
         with self.db.atomic("IMMEDIATE"):
             self._check_event_bucket(bucket_id, event)
             e = EventModel.from_event(self.bucket_keys[bucket_id], event)
-            e.save()
+            # With an id set, save() is an UPDATE. It matches nothing if the event
+            # was deleted or comes from another database, so insert it instead.
+            # Keep nonnumeric string ids as no-ops, as before: they cannot be
+            # inserted into SQLite's integer primary key. Use Peewee's conversion
+            # so numeric string ids still work like they do for updates.
+            if not e.save() and isinstance(EventModel.id.db_value(e.id), int):
+                e.save(force_insert=True)
             event.id = e.id
         return event
 
