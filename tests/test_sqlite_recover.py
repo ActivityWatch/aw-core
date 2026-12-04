@@ -1,5 +1,6 @@
 import glob
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -399,3 +400,232 @@ def test_recover_with_dbpage_timeout_does_not_hang(monkeypatch):
     assert sqlite_recover._recover_with_dbpage("sqlite3", "src", "dest") is False
     assert dump.calls >= 1
     assert load.calls >= 1
+
+
+_PAGE = 4096
+
+
+def _pages(path: str, kind: int, needle: bytes):
+    """Numbers of the b-tree pages of ``kind`` (13 table leaf, 10 index leaf)."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return [
+        p
+        for p in range(1, len(data) // _PAGE)
+        if data[p * _PAGE] == kind and needle in data[p * _PAGE : (p + 1) * _PAGE]
+    ]
+
+
+def _damage(path: str, offset: int, data: bytes) -> None:
+    with open(path, "r+b") as fh:
+        fh.seek(offset)
+        fh.write(data)
+
+
+def _event_leaves(path: str):
+    return _pages(path, 13, b'"app": "t')
+
+
+def _recovered_events(path: str) -> int:
+    assert maybe_recover_malformed_sqlite(path)
+    assert is_sqlite_healthy(path)
+    return int(_counts(path)[0])
+
+
+_needs_cli = pytest.mark.skipif(
+    shutil.which("sqlite3") is None, reason="needs the sqlite3 CLI"
+)
+
+
+@_needs_cli
+def test_dump_fallback_keeps_rows_between_damaged_pages(tmp_path, monkeypatch):
+    """.dump drops everything between the first and last bad page (#215)."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_has_dbpage", lambda _: False)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=20000)
+    leaves = _event_leaves(path)
+    for i in (len(leaves) // 20, len(leaves) * 19 // 20):
+        _damage(path, leaves[i] * _PAGE, b"\xff" * 64)
+    assert _recovered_events(path) > 19700
+    assert not glob.glob(path + ".recovered-tmp*")
+
+
+@_needs_cli
+def test_invalid_utf8_does_not_abort_recovery(tmp_path, monkeypatch):
+    """Undecodable event text must not stop the server from starting (#216)."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_has_dbpage", lambda _: False)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    leaves = _event_leaves(path)
+    _damage(path, leaves[5] * _PAGE, b"\xff" * 64)
+    _damage(path, leaves[8] * _PAGE + _PAGE - 30, b"\xff\xfe\x80\x80")
+    assert _recovered_events(path) > 1800
+    con = sqlite3.connect(path)
+    try:
+        # Every installed row has to be readable by the server.
+        con.execute("SELECT datastr FROM eventmodel").fetchall()
+    finally:
+        con.close()
+
+
+def test_python_fallback_survives_damaged_last_leaf_and_index(tmp_path, monkeypatch):
+    """Neither an index scan nor max(id) is available to list the ids (#217)."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=20000)
+    _damage(path, _event_leaves(path)[-1] * _PAGE, bytes(_PAGE))
+    for index_leaf in _pages(path, 10, b"")[2:]:
+        _damage(path, index_leaf * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) > 19700
+
+
+def test_python_fallback_crosses_wide_id_gaps(tmp_path, monkeypatch):
+    """Ids are sparse after a bucket is deleted; a bad page must not end the walk."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE eventmodel SET id = id + 5000000 WHERE id > 1000")
+    con.commit()
+    con.close()
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.execute("VACUUM")
+    con.close()
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+    leaves = _event_leaves(path)
+    # Last page before the gap and first page after it.
+    for leaf in (leaves[len(leaves) // 2 - 1], leaves[len(leaves) // 2]):
+        _damage(path, leaf * _PAGE, b"\xff" * 64)
+    for index_leaf in _pages(path, 10, b"")[2:]:
+        _damage(path, index_leaf * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) > 1800
+
+
+def test_python_fallback_loses_only_the_damaged_page(tmp_path, monkeypatch):
+    """No healthy neighbour of a bad page is skipped."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    leaf = _event_leaves(path)[10]
+    with open(path, "rb") as fh:
+        fh.seek(leaf * _PAGE + 3)
+        rows_on_leaf = int.from_bytes(fh.read(2), "big")
+    _damage(path, leaf * _PAGE, b"\xff" * 64)
+    assert _recovered_events(path) == 2000 - rows_on_leaf
+
+
+def test_python_fallback_keeps_nonpositive_rowids(tmp_path):
+    """Damage must not discard readable zero/negative ids or signed boundaries."""
+    from aw_datastore.storages import sqlite_recover
+
+    source = str(tmp_path / "source.db")
+    dest = str(tmp_path / "recovered.db")
+    ids = [-(2**63), *range(-1000, 1000), 2**63 - 1]
+    con = sqlite3.connect(source)
+    con.execute("CREATE TABLE readable (id INTEGER PRIMARY KEY, payload TEXT)")
+    con.executemany(
+        "INSERT INTO readable VALUES (?, ?)",
+        ((key, "readable-row" * 10) for key in ids),
+    )
+    con.commit()
+    con.close()
+    leaves = _pages(source, 13, b"readable-row")
+    leaf = leaves[len(leaves) // 4]
+    with open(source, "rb") as fh:
+        fh.seek(leaf * _PAGE + 3)
+        lost = int.from_bytes(fh.read(2), "big")
+    _damage(source, leaf * _PAGE, b"\xff" * 64)
+    assert not is_sqlite_healthy(source)
+
+    assert sqlite_recover._recover_with_python(source, dest)
+    assert is_sqlite_healthy(dest)
+    con = sqlite3.connect(dest)
+    try:
+        recovered = {row[0] for row in con.execute("SELECT id FROM readable")}
+    finally:
+        con.close()
+    assert {-(2**63), -1, 0, 1, 2**63 - 1} <= recovered
+    assert len(recovered) == len(ids) - lost
+
+
+def test_python_fallback_keeps_sparse_rows_after_damaged_overflow(tmp_path):
+    """An unreadable payload must not hide later sparse ids on the same leaf."""
+    from aw_datastore.storages import sqlite_recover
+
+    source = str(tmp_path / "source.db")
+    dest = str(tmp_path / "recovered.db")
+    con = sqlite3.connect(source)
+    con.execute("CREATE TABLE readable (id INTEGER PRIMARY KEY, payload TEXT)")
+    con.executemany(
+        "INSERT INTO readable VALUES (?, ?)",
+        [(1000, "first"), (2000, "x" * 20000), (3000, "last")],
+    )
+    con.commit()
+    con.close()
+    with open(source, "rb") as fh:
+        data = fh.read()
+    overflow = next(
+        p
+        for p in range(1, len(data) // _PAGE)
+        if data[p * _PAGE + 4 : (p + 1) * _PAGE] == b"x" * (_PAGE - 4)
+        and int.from_bytes(data[p * _PAGE : p * _PAGE + 4], "big") != 0
+    )
+    _damage(source, overflow * _PAGE, bytes(4))
+    con = sqlite3.connect(source)
+    try:
+        assert con.execute("SELECT payload FROM readable WHERE id=3000").fetchone()
+        with pytest.raises(sqlite3.DatabaseError):
+            con.execute("SELECT payload FROM readable WHERE id=2000").fetchone()
+    finally:
+        con.close()
+
+    assert sqlite_recover._recover_with_python(source, dest)
+    con = sqlite3.connect(dest)
+    try:
+        assert con.execute("SELECT * FROM readable ORDER BY id").fetchall() == [
+            (1000, "first"),
+            (3000, "last"),
+        ]
+    finally:
+        con.close()
+
+
+def test_python_fallback_finds_every_page_between_damaged_ones(tmp_path, monkeypatch):
+    """Widely spaced ids: each healthy page must be found, not probed for."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE eventmodel SET id = -id")
+    con.execute("UPDATE eventmodel SET id = -id * 1000")
+    con.commit()
+    con.execute("VACUUM")
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()
+    leaves = _event_leaves(path)
+    lost = 0
+    with open(path, "rb") as fh:
+        data = fh.read()
+    # Isolated healthy pages inside a long damaged range.
+    for i in set(range(1, 21)) - {4, 7, 12}:
+        leaf = leaves[i]
+        lost += int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        _damage(path, leaf * _PAGE, b"\xff" * 64)
+    for index_leaf in _pages(path, 10, b"")[2:]:
+        _damage(path, index_leaf * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) == 2000 - lost
