@@ -81,20 +81,37 @@ def test_same_bucket_updates_and_idless_inserts_still_work(storage, batch):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_nonexistent_explicit_id_is_stored(storage, batch):
-    missing = event("missing", 123456)
+@pytest.mark.parametrize("event_id", [123456, "123456"])
+def test_nonexistent_explicit_id_is_stored(storage, batch, event_id):
+    missing = event("missing", event_id)
     if batch:
         storage.insert_many("source", [missing, event("new")])
         assert storage.get_eventcount("source") == 2
     else:
         assert storage.insert_one("source", missing) is missing
         assert storage.get_eventcount("source") == 1
-    assert missing.id == 123456
+    assert str(missing.id) == "123456"
     assert storage.get_event("source", 123456).data == {"label": "missing"}
     assert storage.get_eventcount("destination") == 0
     # Later events still get an id of their own.
     later = storage.insert_one("source", event("later"))
     assert later.id not in (None, 123456)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("event_id", ["abc", "", "1.5"])
+def test_nonnumeric_explicit_id_remains_a_noop(storage, batch, event_id):
+    invalid = event("invalid", event_id)
+    if batch:
+        storage.insert_many("source", [invalid, event("new")])
+        assert storage.get_eventcount("source") == 1
+        assert storage.get_events("source", -1)[0].data == {"label": "new"}
+    else:
+        result = storage.insert_one("source", invalid)
+        assert result is invalid
+        assert storage.get_eventcount("source") == 0
+    assert invalid.id == event_id
+    assert storage.get_eventcount("destination") == 0
 
 
 def test_deleted_event_can_be_stored_again(storage):
