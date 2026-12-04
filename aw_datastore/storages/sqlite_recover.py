@@ -458,11 +458,16 @@ def _copy_rows_around_damage(
         "WHERE rowid >= ? ORDER BY rowid"
     )
 
-    def first_row(key: int):
+    def first_row(key: int, *, rowid_only: bool = False):
         # A fresh connection per probe: one that hit a bad page stays poisoned.
         con = _open_ro(src)
         try:
-            return con.execute(f"{select} LIMIT 1", (key,)).fetchone()
+            query = (
+                f"SELECT rowid FROM {ident} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"
+                if rowid_only
+                else select
+            )
+            return con.execute(f"{query} LIMIT 1", (key,)).fetchone()
         finally:
             con.close()
 
@@ -496,6 +501,16 @@ def _copy_rows_around_damage(
             if row is None:
                 break
             save(row)
+            continue
+        except sqlite3.Error:
+            pass
+        try:
+            # A damaged overflow payload can leave its rowid readable. Skip
+            # that row, not 256 integer keys that may all precede a sparse id.
+            row = first_row(key, rowid_only=True)
+            if row is None:
+                break
+            key, skips = row[0] + 1, 0
             continue
         except sqlite3.Error:
             skips += 1

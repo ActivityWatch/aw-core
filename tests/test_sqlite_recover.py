@@ -561,6 +561,48 @@ def test_python_fallback_keeps_nonpositive_rowids(tmp_path):
     assert len(recovered) == len(ids) - lost
 
 
+def test_python_fallback_keeps_sparse_rows_after_damaged_overflow(tmp_path):
+    """An unreadable payload must not hide later sparse ids on the same leaf."""
+    from aw_datastore.storages import sqlite_recover
+
+    source = str(tmp_path / "source.db")
+    dest = str(tmp_path / "recovered.db")
+    con = sqlite3.connect(source)
+    con.execute("CREATE TABLE readable (id INTEGER PRIMARY KEY, payload TEXT)")
+    con.executemany(
+        "INSERT INTO readable VALUES (?, ?)",
+        [(1000, "first"), (2000, "x" * 20000), (3000, "last")],
+    )
+    con.commit()
+    con.close()
+    with open(source, "rb") as fh:
+        data = fh.read()
+    overflow = next(
+        p
+        for p in range(1, len(data) // _PAGE)
+        if data[p * _PAGE + 4 : (p + 1) * _PAGE] == b"x" * (_PAGE - 4)
+        and int.from_bytes(data[p * _PAGE : p * _PAGE + 4], "big") != 0
+    )
+    _damage(source, overflow * _PAGE, bytes(4))
+    con = sqlite3.connect(source)
+    try:
+        assert con.execute("SELECT payload FROM readable WHERE id=3000").fetchone()
+        with pytest.raises(sqlite3.DatabaseError):
+            con.execute("SELECT payload FROM readable WHERE id=2000").fetchone()
+    finally:
+        con.close()
+
+    assert sqlite_recover._recover_with_python(source, dest)
+    con = sqlite3.connect(dest)
+    try:
+        assert con.execute("SELECT * FROM readable ORDER BY id").fetchall() == [
+            (1000, "first"),
+            (3000, "last"),
+        ]
+    finally:
+        con.close()
+
+
 def test_python_fallback_finds_every_page_between_damaged_ones(tmp_path, monkeypatch):
     """Widely spaced ids: each healthy page must be found, not probed for."""
     from aw_datastore.storages import sqlite_recover
