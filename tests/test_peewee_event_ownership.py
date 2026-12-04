@@ -99,7 +99,8 @@ def test_nonexistent_explicit_id_is_stored(storage, batch):
 
 def test_deleted_event_can_be_stored_again(storage):
     original = storage.insert_one("source", event("original"))
-    assert storage.delete("source", original.id)
+    deleted = storage.delete("source", original.id)
+    assert deleted
     storage.insert_one("source", event("original", original.id))
     assert storage.get_event("source", original.id).data == {"label": "original"}
     assert storage.get_eventcount("source") == 1
