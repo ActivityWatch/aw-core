@@ -8,9 +8,11 @@ restored 148k events on a real corrupt ``peewee-sqlite.v2.db``).
 This module tries, in order:
 
 1. ``sqlite3 .recover`` when dbpage is available
-2. ``sqlite3 .bail off .dump`` with ``ROLLBACK`` rewritten to ``COMMIT``
-3. Pure-Python schema + row copy (Windows CI has no sqlite3 CLI)
-4. Reconstruct any ``eventmodel.bucket_id`` rows missing from ``bucketmodel``
+2. Otherwise both ``sqlite3 .bail off .dump`` (with ``ROLLBACK`` rewritten to
+   ``COMMIT``) and a pure-Python schema + row copy, keeping whichever has more
+   events. ``.dump`` drops everything between two damaged pages. Without the
+   sqlite3 CLI (Windows) only the row copy runs.
+3. Reconstruct any ``eventmodel.bucket_id`` rows missing from ``bucketmodel``
 
 The original file is copied aside as ``<path>.corrupt-<UTC>`` before replacement.
 Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
@@ -18,6 +20,7 @@ Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import os
 import shutil
@@ -163,17 +166,48 @@ def _try_recover(src: str, dest: str) -> bool:
         if _has_dbpage(sqlite_bin) and _recover_with_dbpage(sqlite_bin, src, dest):
             return True
         try:
-            if _recover_with_dump(sqlite_bin, src, dest):
-                return True
-        except SqliteRecoverError as exc:
+            dumped = _recover_with_dump(sqlite_bin, src, dest)
+        except (SqliteRecoverError, OSError, ValueError) as exc:
             logger.info("CLI dump recover failed, trying Python fallback: %s", exc)
-            _truncate(dest)
+            dumped = False
+        if dumped:
+            _keep_python_copy_if_better(src, dest)
+            return True
+        _truncate(dest)
     if _recover_with_python(src, dest):
         return True
     raise SqliteRecoverError(
         "sqlite3 CLI recover/dump failed or is missing, and the Python "
         "row-copy fallback produced no database"
     )
+
+
+def _keep_python_copy_if_better(src: str, dest: str) -> None:
+    """Replace the ``.dump`` result in ``dest`` if a row copy saves more events."""
+    alt = dest + "-rows"
+    _remove_if_exists(alt)
+    try:
+        _prepare_recovery_file(dest, alt)
+        if _recover_with_python(src, alt):
+            dumped, copied = _salvaged(dest), _salvaged(alt)
+            if copied > dumped:
+                logger.warning(
+                    "sqlite3 .dump salvaged %s events, row copy %s; using row copy",
+                    dumped[0],
+                    copied[0],
+                )
+                os.replace(alt, dest)
+    except OSError as exc:
+        # For example no disk space for a second copy: the dump is still usable.
+        logger.info("Python row copy not compared with the dump: %s", exc)
+    finally:
+        _remove_if_exists(alt)
+
+
+def _salvaged(path: str) -> tuple[int, int]:
+    """(events, buckets) in a recovered file; -1 for a missing/unreadable table."""
+    events, buckets = (int(n) if n.isdigit() else -1 for n in _counts(path))
+    return events, buckets
 
 
 def _recover_with_dbpage(sqlite_bin: str, src: str, dest: str) -> bool:
@@ -227,7 +261,10 @@ def _recover_with_dump(sqlite_bin: str, src: str, dest: str) -> bool:
         dump = subprocess.run(
             [sqlite_bin, src, ".bail off", ".dump"],
             capture_output=True,
-            text=True,
+            # Damaged text need not be valid UTF-8, and the server could not
+            # read such a row back, so replace the bad bytes here.
+            encoding="utf-8",
+            errors="replace",
             timeout=RECOVER_TIMEOUT_SEC,
         )
     except subprocess.TimeoutExpired as exc:
@@ -242,7 +279,8 @@ def _recover_with_dump(sqlite_bin: str, src: str, dest: str) -> bool:
             [sqlite_bin, dest],
             input=sql,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=RECOVER_TIMEOUT_SEC,
         )
     except subprocess.TimeoutExpired as exc:
@@ -267,7 +305,10 @@ def _ident(name: str) -> str:
 
 
 def _open_ro(path: str) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # Keep rows with damaged text, in a form the server can read back.
+    con.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
+    return con
 
 
 def _recover_with_python(src: str, dest: str) -> bool:
@@ -335,7 +376,6 @@ def _recover_with_python(src: str, dest: str) -> bool:
 def _copy_table_rows(src: str, dest_con: sqlite3.Connection, table: str) -> int:
     ident = _ident(table)
     src_con = _open_ro(src)
-    copied = 0
     try:
         cols = [row[1] for row in src_con.execute(f"PRAGMA table_info({ident})")]
         if not cols:
@@ -345,48 +385,146 @@ def _copy_table_rows(src: str, dest_con: sqlite3.Connection, table: str) -> int:
         insert_sql = (
             f"INSERT OR IGNORE INTO {ident} ({col_list}) VALUES ({placeholders})"
         )
-        pk_cols = [
-            row[1] for row in src_con.execute(f"PRAGMA table_info({ident})") if row[5]
-        ]
         try:
             rows = src_con.execute(f"SELECT {col_list} FROM {ident}").fetchall()
             dest_con.executemany(insert_sql, rows)
             dest_con.commit()
             return len(rows)
         except sqlite3.Error:
-            src_con.close()
-            src_con = _open_ro(src)
-        if not pk_cols:
-            return 0
-        pk = pk_cols[0]
-        pk_ident = _ident(pk)
-        try:
-            ids = [row[0] for row in src_con.execute(f"SELECT {pk_ident} FROM {ident}")]
-        except sqlite3.Error:
-            src_con.close()
-            src_con = _open_ro(src)
-            # Integer primary keys are the peewee/eventmodel case.
-            try:
-                mx = src_con.execute(f"SELECT max({pk_ident}) FROM {ident}").fetchone()
-                ids = list(range(1, int(mx[0]) + 1)) if mx and mx[0] else []
-            except sqlite3.Error:
-                return 0
-        for key in ids:
-            try:
-                row = src_con.execute(
-                    f"SELECT {col_list} FROM {ident} WHERE {pk_ident}=?",
-                    (key,),
-                ).fetchone()
-                if row:
-                    dest_con.execute(insert_sql, row)
-                    copied += 1
-            except sqlite3.Error:
-                src_con.close()
-                src_con = _open_ro(src)
-        dest_con.commit()
-        return copied
+            dest_con.rollback()
     finally:
         src_con.close()
+    return _copy_rows_around_damage(src, dest_con, ident, col_list, insert_sql)
+
+
+_MAX_ROWID = 2**63 - 1
+# Unreadable rowids to step over one at a time before jumping to the next page.
+# Lets the walk resume on the same page when only one row is unreadable.
+_LINEAR_SKIPS = 256
+
+
+def _varint(buf: bytes) -> int:
+    """Decode the 1-9 byte SQLite varint at the start of ``buf`` as a signed integer."""
+    value = 0
+    for i in range(9):
+        byte = buf[i]
+        if i == 8:
+            value = (value << 8) | byte
+        else:
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                break
+    return value - 2**64 if value >= 2**63 else value
+
+
+def _page_start_rowids(path: str) -> list[int]:
+    """Rowids at which some table leaf page may start, sorted.
+
+    Read from the separator keys in the interior table b-tree pages of the
+    database and its WAL. Entries of other tables are included and harmless.
+    """
+    starts: set[int] = set()
+    with open(path, "rb") as fh:
+        size = int.from_bytes(fh.read(18)[16:18], "big")
+    size = 65536 if size == 1 else size
+    if size < 512:
+        return []
+    for name, offset, gap in ((path, 0, 0), (path + "-wal", 32, 24)):
+        if not os.path.exists(name):
+            continue
+        with open(name, "rb") as fh:
+            fh.seek(offset)
+            while len(frame := fh.read(gap + size)) == gap + size:
+                page = frame[gap:]
+                if page[0] != 5:  # interior table b-tree page
+                    continue
+                cells = int.from_bytes(page[3:5], "big")
+                for i in range(min(cells, (size - 12) // 2)):
+                    at = int.from_bytes(page[12 + 2 * i : 14 + 2 * i], "big")
+                    starts.add(_varint(page[at + 4 : at + 13].ljust(9, b"\0")) + 1)
+    return sorted(starts)
+
+
+def _copy_rows_around_damage(
+    src: str, dest_con: sqlite3.Connection, ident: str, col_list: str, insert_sql: str
+) -> int:
+    """Copy rows in rowid order, resuming after each unreadable stretch.
+
+    Uses only the table b-tree: neither an index nor ``max(id)`` has to be
+    readable. Rowids may be sparse.
+    """
+    select = (
+        f"SELECT rowid, {col_list} FROM {ident} NOT INDEXED "
+        "WHERE rowid >= ? ORDER BY rowid"
+    )
+
+    def first_row(key: int, *, rowid_only: bool = False):
+        # A fresh connection per probe: one that hit a bad page stays poisoned.
+        con = _open_ro(src)
+        try:
+            query = (
+                f"SELECT rowid FROM {ident} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"
+                if rowid_only
+                else select
+            )
+            return con.execute(f"{query} LIMIT 1", (key,)).fetchone()
+        finally:
+            con.close()
+
+    copied = skips = 0
+    key = -_MAX_ROWID - 1
+    starts: list[int] | None = None
+
+    def save(row) -> None:
+        nonlocal copied, key, skips
+        key, skips = row[0] + 1, 0
+        try:
+            dest_con.execute(insert_sql, row[1:])
+            copied += 1
+        except sqlite3.Error as exc:
+            logger.info("Row %s of %s not saved: %s", row[0], ident, exc)
+
+    while key <= _MAX_ROWID:
+        con = _open_ro(src)
+        try:
+            for row in con.execute(select, (key,)):
+                save(row)
+            break
+        except sqlite3.Error as exc:
+            logger.debug("Reading %s at rowid %s failed: %s", ident, key, exc)
+        finally:
+            con.close()
+        try:
+            # Older Pythons step one row ahead, so the failed scan may have
+            # dropped a good row just before the bad page.
+            row = first_row(key)
+            if row is None:
+                break
+            save(row)
+            continue
+        except sqlite3.Error:
+            pass
+        try:
+            # A damaged overflow payload can leave its rowid readable. Skip
+            # that row, not 256 integer keys that may all precede a sparse id.
+            row = first_row(key, rowid_only=True)
+            if row is None:
+                break
+            key, skips = row[0] + 1, 0
+            continue
+        except sqlite3.Error:
+            skips += 1
+        if skips < _LINEAR_SKIPS:
+            key += 1
+            continue
+        if starts is None:
+            starts = _page_start_rowids(src)
+        i = bisect.bisect_right(starts, key)
+        if i == len(starts):
+            break
+        key = starts[i]
+    dest_con.commit()
+    return copied
 
 
 _BUCKETMODEL_DDL = (
