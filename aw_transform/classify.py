@@ -109,21 +109,140 @@ def compile_rules(
     return rules_key, compiled
 
 
-def _data_key(e: Event) -> Tuple[str, bool]:
-    """Key identifying an event's data; the bool says if it is stable across queries."""
-    try:
-        return json.dumps(e.data, sort_keys=True), True
-    except TypeError:
-        # id() is only unique while the object lives, so never memoize it globally
-        return str(id(e.data)), False
+def _data_key(e: Event) -> Tuple[Any, bool]:
+    """Key identifying an event's string data; the bool says if it is stable across queries.
+
+    Only string values can match regex rules, so keying on a sorted tuple of
+    ``(key, str_value)`` pairs is exact, collision-free, directly hashable in C,
+    and avoids running ``json.dumps(e.data, sort_keys=True)`` on every event.
+    """
+    data = e["data"] if "data" in e and e["data"] is not None else {}
+    # Fast path for the common 1-2 string-field dicts without allocating a list
+    n = len(data)
+    if n == 2:
+        it = iter(data.items())
+        k1, v1 = next(it)
+        k2, v2 = next(it)
+        if type(v1) is str and type(v2) is str:
+            return (((k1, v1), (k2, v2)) if k1 <= k2 else ((k2, v2), (k1, v1))), True
+    elif n == 1:
+        k1, v1 = next(iter(data.items()))
+        if type(v1) is str:
+            return ((k1, v1),), True
+    elif n == 0:
+        return (), True
+
+    items = []
+    stable = True
+    for k, v in data.items():
+        t = type(v)
+        if t is str:
+            items.append((k, v))
+        elif t not in (int, float, bool, type(None)):
+            # Non-scalar values (lists/dicts/arbitrary objects): verify JSON
+            # serializability so non-JSON objects are never memoized globally.
+            try:
+                json.dumps(v)
+            except TypeError:
+                return str(id(data)), False
+    if len(items) > 1:
+        items.sort()
+    return tuple(items), stable
 
 
 _Search = Callable[[str], Any]
 _Step = Tuple[Any, _Search, Optional[Tuple[str, ...]]]
+# A batch groups consecutive rules sharing (select_keys, ignore_case) with a fast
+# prefilter: either a tuple of pure-ASCII literal substrings (checked via C `in`
+# against a NUL-joined haystack) or a combined regex compiled with the batch's
+# uniform flags (preserving CPython sre's INFO prefix optimization).
+_PlanBatch = Tuple[
+    Optional[Tuple[str, ...]],  # literal prefilter substrings (all ASCII, no NUL)
+    bool,  # ignore_case for literal prefilter
+    Optional[_Search],  # combined regex prefilter (used when literal prefilter is None)
+    Optional[Tuple[str, ...]],  # select_keys
+    List[_Step],
+]
+_PREFILTER_BATCH_SIZE = 64
+
+# Patterns containing backreferences (\1..\9, (?P=...)), global inline flags
+# (?i)/(?m)/(?s)/(?x)/(?a)/(?u), or conditional groups cannot be safely embedded
+# inside a combined alternation `(?:p1)|(?:p2)`.
+_UNSAFE_COMBINED_RE = re.compile(
+    r"\\(?:[1-9]|g<)|\([?][P=]|(?<!\\)\(\?[aiLmsux]+(?:-[imsx]+)?\)"
+)
+_REGEX_META_RE = re.compile(r"[.^$*+?{}\[\]\\()]")
 
 
-def _plan(classes: List[Tuple[Any, Rule]], for_category: bool) -> List[_Step]:
-    """Precompute (class, regex.search, select_keys) steps for matching.
+def _extract_ascii_literals(pattern: str, ignore_case: bool) -> Optional[Tuple[str, ...]]:
+    """Return literal alternation substrings if `pattern` is pure literal(s), else None."""
+    if not pattern or "\x00" in pattern or _REGEX_META_RE.search(pattern):
+        return None
+    parts = pattern.split("|")
+    if any(not p for p in parts):
+        return None
+    if ignore_case:
+        # Restrict case-insensitive literal matching to ASCII so Unicode case-folding
+        # edge cases (e.g. ß/İ/ſ) always go through Python's re engine.
+        if not pattern.isascii():
+            return None
+        return tuple(p.lower() for p in parts)
+    return tuple(parts)
+
+
+def _build_batches(steps: List[Tuple[Any, Rule]]) -> List[_PlanBatch]:
+    """Group consecutive same-(select_keys, ignore_case) steps into prefiltered batches."""
+    batches: List[_PlanBatch] = []
+    i = 0
+    n = len(steps)
+    while i < n:
+        _, first_rule = steps[i]
+        keys: Optional[Tuple[str, ...]] = (
+            tuple(first_rule.select_keys) if first_rule.select_keys else None
+        )
+        ignore_case = first_rule.ignore_case
+        run: List[Tuple[Any, Rule]] = []
+        while i < n and len(run) < _PREFILTER_BATCH_SIZE:
+            cls, rule = steps[i]
+            r_keys = tuple(rule.select_keys) if rule.select_keys else None
+            if r_keys != keys or rule.ignore_case != ignore_case:
+                break
+            run.append((cls, rule))
+            i += 1
+
+        step_items: List[_Step] = [
+            (cls, rule.regex.search, keys)  # type: ignore[union-attr]
+            for cls, rule in run
+        ]
+        lit_prefilter: Optional[Tuple[str, ...]] = None
+        rx_prefilter: Optional[_Search] = None
+        if len(run) >= 4:
+            all_lits: List[str] = []
+            all_literal = True
+            for _, rule in run:
+                lits = _extract_ascii_literals(rule.regex.pattern, ignore_case)  # type: ignore[union-attr]
+                if lits is None:
+                    all_literal = False
+                    break
+                all_lits.extend(lits)
+            if all_literal:
+                lit_prefilter = tuple(all_lits)
+            else:
+                patterns = [rule.regex.pattern for _, rule in run]  # type: ignore[union-attr]
+                if not any(_UNSAFE_COMBINED_RE.search(p) for p in patterns):
+                    flags = (re.IGNORECASE if ignore_case else 0) | re.UNICODE
+                    try:
+                        rx_prefilter = re.compile(
+                            "|".join(f"(?:{p})" for p in patterns), flags
+                        ).search
+                    except re.error:
+                        rx_prefilter = None
+        batches.append((lit_prefilter, ignore_case, rx_prefilter, keys, step_items))
+    return batches
+
+
+def _plan(classes: List[Tuple[Any, Rule]], for_category: bool) -> List[_PlanBatch]:
+    """Precompute batched prefilters and steps for matching.
 
     For categories the steps are ordered by (rank, position) descending, so the
     first match is exactly what :func:`_pick_category` would pick from all
@@ -137,19 +256,12 @@ def _plan(classes: List[Tuple[Any, Rule]], for_category: bool) -> List[_Step]:
     ]
     if for_category:
         steps.sort(key=lambda s: (_effective_rank(s[1], s[2]), s[0]), reverse=True)
-    return [
-        (
-            cls,
-            rule.regex.search,  # type: ignore[union-attr]
-            tuple(rule.select_keys) if rule.select_keys else None,
-        )
-        for _, cls, rule in steps
-    ]
+    return _build_batches([(cls, rule) for _, cls, rule in steps])
 
 
 def _cached_plan(
     classes: List[Tuple[Any, Rule]], rules_key: Optional[str], for_category: bool
-) -> List[_Step]:
+) -> List[_PlanBatch]:
     if rules_key is None:
         return _plan(classes, for_category)
     plan_key = (rules_key, for_category)
@@ -160,15 +272,20 @@ def _cached_plan(
     return plan
 
 
-def _matching(data: Dict[str, Any], plan: List[_Step], first_only: bool) -> list:
+def _matching(data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool) -> list:
     """Classes whose rule matches any (selected) string value, like Rule.match.
 
     String values are collected once per event instead of once per rule.
+    Consecutive rules sharing ``(select_keys, ignore_case)`` share a fast
+    prefilter (C substring scan for literal batches, or uniform-flag combined
+    regex otherwise) so non-matching batches are skipped in one pass.
     """
     all_values = [v for v in data.values() if isinstance(v, str)]
+    all_joined: Optional[str] = None
+    all_joined_lower: Optional[str] = None
     selected: Dict[Tuple[str, ...], List[str]] = {}
     found = []
-    for cls, search, keys in plan:
+    for lit_prefilter, ignore_case, rx_prefilter, keys, batch_steps in plan:
         if keys is None:
             values = all_values
         else:
@@ -177,12 +294,34 @@ def _matching(data: Dict[str, Any], plan: List[_Step], first_only: bool) -> list
                 values = selected[keys] = [
                     v for v in (data.get(k) for k in keys) if isinstance(v, str)
                 ]
-        for v in values:
-            if search(v):
-                found.append(cls)
-                if first_only:
-                    return found
-                break
+        if not values:
+            continue
+        if lit_prefilter is not None:
+            if keys is None:
+                if all_joined is None:
+                    all_joined = "\x00".join(values)
+                if ignore_case:
+                    if all_joined_lower is None:
+                        all_joined_lower = all_joined.lower()
+                    hay = all_joined_lower
+                else:
+                    hay = all_joined
+            else:
+                hay = "\x00".join(values)
+                if ignore_case:
+                    hay = hay.lower()
+            if not any(lit in hay for lit in lit_prefilter):
+                continue
+        elif rx_prefilter is not None:
+            if not any(rx_prefilter(v) for v in values):
+                continue
+        for cls, search, _ in batch_steps:
+            for v in values:
+                if search(v):
+                    found.append(cls)
+                    if first_only:
+                        return found
+                    break
     return found
 
 
@@ -197,7 +336,7 @@ def categorize(
     across calls when ``rules_key`` (from :func:`compile_rules`) is given.
     """
     plan = _cached_plan(classes, rules_key, for_category=True)
-    cache: Dict[str, Tuple[str, ...]] = {}
+    cache: Dict[Any, Tuple[str, ...]] = {}
     for e in events:
         key, stable = _data_key(e)
         category = cache.get(key)
@@ -251,7 +390,7 @@ def tag(
     several tags.
     """
     plan = _cached_plan(classes, rules_key, for_category=False)
-    cache: Dict[str, Tuple[Tag, ...]] = {}
+    cache: Dict[Any, Tuple[Tag, ...]] = {}
     for e in events:
         key, stable = _data_key(e)
         tags = cache.get(key)

@@ -37,7 +37,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     # measurable share of the year-long Activity query
     # (ActivityWatch/activitywatch#1545).
     events = [
-        Event(id=e.id, timestamp=e.timestamp, duration=e.duration, data=dict(e.data))
+        Event._from_trusted(e.id, e.timestamp, e.duration, dict(e.data))
         for e in events
     ]
     # Sort by (timestamp, duration) so shorter same-timestamp events come first.
