@@ -11,7 +11,7 @@ from typing import (
 
 import iso8601
 from aw_core.dirs import get_data_dir, legacy_testing_suffix
-from aw_core.models import Event
+from aw_core.models import Event, _timestamp_parse
 from playhouse.migrate import SqliteMigrator, migrate
 
 try:
@@ -164,6 +164,38 @@ class EventModel(BaseModel):
         }
 
 
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
+def _decode_event_data(
+    datastr: str, flat_cache: Dict[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Decode event JSON with a per-call cache for flat scalar dicts.
+
+    Flat dicts (e.g. ``{"app": ..., "title": ...}``) contain only immutable
+    scalars so ``cached.copy()`` returns a fully independent dict without
+    re-running ``json.loads`` on repeated heartbeat payloads. Any dict with
+    nested containers is parsed fresh to avoid shared mutable state.
+    """
+    cached = flat_cache.get(datastr)
+    if cached is not None:
+        return cached.copy()
+    parsed = json.loads(datastr)
+    if (
+        isinstance(parsed, dict)
+        and len(flat_cache) < 8192
+        and all(type(v) in _SCALAR_TYPES for v in parsed.values())
+    ):
+        flat_cache[datastr] = parsed
+        return parsed.copy()
+    return parsed
+
+
+def _parse_db_timestamp(ts: Any) -> datetime:
+    parsed = _timestamp_parse(ts)
+    return parsed if parsed.tzinfo is timezone.utc else parsed.astimezone(timezone.utc)
+
+
 class PeeweeStorage(AbstractStorage):
     sid = "peewee"
 
@@ -255,13 +287,14 @@ class PeeweeStorage(AbstractStorage):
             "WHERE bucket_id = ? ORDER BY timestamp DESC, duration ASC, id ASC",
             (self.bucket_keys[bucket_id],),
         )
+        flat_cache: Dict[str, Dict[str, Any]] = {}
         try:
             for event_id, timestamp, duration, datastr in cursor:
-                yield Event(
-                    id=event_id,
-                    timestamp=timestamp,
-                    duration=float(duration),
-                    data=json.loads(datastr),
+                yield Event._from_trusted(
+                    event_id,
+                    _parse_db_timestamp(timestamp),
+                    timedelta(seconds=float(duration)),
+                    _decode_event_data(datastr, flat_cache),
                 )
         finally:
             cursor.close()
@@ -458,52 +491,76 @@ class PeeweeStorage(AbstractStorage):
         """
         Fetch events from a certain bucket, optionally from a given range of time.
 
-        Example raw query:
-
-            SELECT strftime(
-              "%Y-%m-%d %H:%M:%f+00:00",
-              ((julianday(timestamp) - 2440587.5) * 86400),
-              'unixepoch'
-            )
-            FROM eventmodel
-            WHERE eventmodel.timestamp > '2021-06-20'
-            LIMIT 10;
-
+        Streams rows directly from SQLite into a single list of Events (bypassing
+        Peewee's ORM model hydration, Decimal conversion, and failed strptime
+        fallbacks, and avoiding building 3x copies in RAM).
         """
         if limit == 0:
             return []
-        q = (
-            EventModel.select()
-            .where(EventModel.bucket == self.bucket_keys[bucket_id])
-            # Tie-break equal timestamps like aw-server-rust
-            # (starttime DESC, endtime ASC, id ASC) so the order is deterministic
-            # and the same on both servers (aw-core#163).
-            # SQLite only sorts within runs of equal timestamps here, the index
-            # still serves the range scan and the primary order.
-            .order_by(
-                EventModel.timestamp.desc(),
-                EventModel.duration.asc(),
-                EventModel.id.asc(),
+
+        if starttime is not None:
+            starttime = starttime.astimezone(timezone.utc)
+        if endtime is not None:
+            endtime = endtime.astimezone(timezone.utc)
+
+        # Build SQL directly to match _where_range and the deterministic order
+        # (timestamp DESC, duration ASC, id ASC; aw-core#163).
+        clauses = ["bucket_id = ?"]
+        params: List[Any] = [self.bucket_keys[bucket_id]]
+
+        if starttime is not None:
+            # Index lower bound (assumes events aren't >24h), plus short-circuit
+            # so rows with timestamp >= starttime AND duration >= 0 skip the
+            # expensive per-row strftime(julianday(...)) calculation.
+            clauses.append("timestamp >= ?")
+            params.append(starttime - timedelta(hours=24))
+            clauses.append(
+                "((timestamp >= ? AND duration >= 0) OR "
+                "strftime('%Y-%m-%d %H:%M:%f+00:00', "
+                "(julianday(timestamp) - 2440587.5) * 86400.0 + duration, 'unixepoch') >= ?)"
             )
-            .limit(limit)
+            params.append(starttime)
+            params.append(starttime)
+
+        if endtime is not None:
+            clauses.append("timestamp <= ?")
+            params.append(endtime)
+
+        sql = (
+            "SELECT id, timestamp, duration, datastr FROM eventmodel WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY timestamp DESC, duration ASC, id ASC"
         )
+        if limit is not None and limit >= 0:
+            sql += " LIMIT ?"
+            params.append(limit)
 
-        q = self._where_range(q, starttime, endtime)
-
-        res = q.execute()
-        events = [Event(**e) for e in list(map(EventModel.json, res))]
-
-        # Trim events that are out of range (as done in aw-server-rust)
-        # TODO: Do the same for the other storage methods
-        for e in events:
-            if starttime:
-                if e.timestamp < starttime:
-                    e_end = e.timestamp + e.duration
-                    e.timestamp = starttime
-                    e.duration = e_end - e.timestamp
-            if endtime:
-                if e.timestamp + e.duration > endtime:
-                    e.duration = endtime - e.timestamp
+        cursor = self.db.execute_sql(sql, params)
+        events: List[Event] = []
+        flat_cache: Dict[str, Dict[str, Any]] = {}
+        try:
+            # Normalize trim bounds once (matching Event._timestamp_parse ms truncation)
+            trim_start = _parse_db_timestamp(starttime) if starttime is not None else None
+            trim_end = _parse_db_timestamp(endtime) if endtime is not None else None
+            append = events.append
+            for event_id, raw_ts, raw_dur, datastr in cursor:
+                ts = _parse_db_timestamp(raw_ts)
+                dur = timedelta(seconds=float(raw_dur))
+                if trim_start is not None and ts < trim_start:
+                    dur = (ts + dur) - trim_start
+                    ts = trim_start
+                if trim_end is not None and ts + dur > trim_end:
+                    dur = trim_end - ts
+                append(
+                    Event._from_trusted(
+                        event_id,
+                        ts,
+                        dur,
+                        _decode_event_data(datastr, flat_cache),
+                    )
+                )
+        finally:
+            cursor.close()
 
         return events
 
@@ -534,10 +591,12 @@ class PeeweeStorage(AbstractStorage):
             # We'll assume events aren't >24h
             q = q.where(starttime - timedelta(hours=24) <= EventModel.timestamp)
 
-            # This can be slow on large databases...
-            # Tried creating various indexes and using SQLite's unlikely() function, but it had no effect
+            # Short-circuit: rows starting at/after starttime with non-negative
+            # duration always satisfy endtime >= starttime without running
+            # strftime(julianday(...)) in SQLite.
             q = q.where(
-                starttime <= dt_plus_duration(EventModel.timestamp, EventModel.duration)
+                ((EventModel.timestamp >= starttime) & (EventModel.duration >= 0))
+                | (starttime <= dt_plus_duration(EventModel.timestamp, EventModel.duration))
             )
         if endtime:
             q = q.where(EventModel.timestamp <= endtime)
