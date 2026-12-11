@@ -202,3 +202,98 @@ def test_classify_prefilter_matches_rule_oracle():
                 best_cat = cat
                 best_rank = len(cat) * 10
         assert cat_out[idx].data["$category"] == best_cat
+
+
+def test_classify_prefilter_unicode_ignorecase_and_conditional_groups():
+    """Prefilters preserve Unicode re.IGNORECASE folding and conditional groups."""
+    from datetime import datetime, timezone
+
+    from aw_core.models import Event
+    from aw_transform.classify import Rule, categorize
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    # 4+ consecutive case-insensitive ASCII literal rules trigger the literal prefilter.
+    # 'ſ' (U+017F) matches 's' and 'Fırefox' (dotless 'ı') matches 'firefox' under
+    # Python's re.IGNORECASE, even though .lower() leaves them unchanged.
+    for select_keys in (None, ["title"]):
+        extra = {"select_keys": select_keys} if select_keys else {}
+        lit_rules = [
+            (["Hit"], Rule({"type": "regex", "regex": "s", "ignore_case": True, **extra})),
+            (["FF"], Rule({"type": "regex", "regex": "firefox", "ignore_case": True, **extra})),
+            (["M3"], Rule({"type": "regex", "regex": "never3", "ignore_case": True, **extra})),
+            (["M4"], Rule({"type": "regex", "regex": "never4", "ignore_case": True, **extra})),
+        ]
+        ev_long_s = Event(timestamp=now, duration=1, data={"title": "ſ"})
+        ev_dotless = Event(timestamp=now, duration=1, data={"title": "Fırefox"})
+        out = categorize([ev_long_s, ev_dotless], lit_rules)
+        assert out[0].data["$category"] == ["Hit"]
+        assert out[1].data["$category"] == ["FF"]
+
+    # String subclasses (like StrEnum) must be included in memoization keys so
+    # events with different string-subclass titles never share cached results.
+    class _StrSub(str):
+        pass
+
+    sub_rules = [(["Match"], Rule({"type": "regex", "regex": "alpha"}))]
+    sub_events = [
+        Event(timestamp=now, duration=1, data={"title": _StrSub("alpha")}),
+        Event(timestamp=now, duration=1, data={"title": _StrSub("beta")}),
+    ]
+    sub_out = categorize(sub_events, sub_rules)
+    assert sub_out[0].data["$category"] == ["Match"]
+    assert sub_out[1].data["$category"] == ["Uncategorized"]
+
+    # 4+ consecutive regex rules with a numeric conditional group (?(1)...) must not
+    # be combined into one alternation where earlier groups shift group indices.
+    cond_rules = [
+        (["R1"], Rule({"type": "regex", "regex": "(x)never"})),
+        (["R2"], Rule({"type": "regex", "regex": "(a)?(?(1)b|c)"})),
+        (["R3"], Rule({"type": "regex", "regex": "never2"})),
+        (["R4"], Rule({"type": "regex", "regex": "never3"})),
+    ]
+    ev_cond = Event(timestamp=now, duration=1, data={"title": "ab"})
+    out_cond = categorize([ev_cond], cond_rules)
+    assert out_cond[0].data["$category"] == ["R2"]
+
+
+def test_merge_events_by_keys_json_equivalence_edges():
+    """Fast key builder preserves -0.0/0.0 distinction and list/tuple & IntEnum equivalence."""
+    from datetime import datetime, timezone
+    from enum import IntEnum
+
+    from aw_core.models import Event
+    from aw_transform.merge_events_by_keys import merge_events_by_keys
+
+    class _Code(IntEnum):
+        ONE = 1
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    # -0.0 and 0.0 remain separate groups (matching json.dumps)
+    zeros = [
+        Event(timestamp=now, duration=1, data={"x": -0.0}),
+        Event(timestamp=now, duration=2, data={"x": 0.0}),
+    ]
+    merged_zeros = merge_events_by_keys(zeros, ["x"])
+    assert len(merged_zeros) == 2
+
+    # list and tuple with identical elements merge into one group (matching json.dumps)
+    seqs = [
+        Event(timestamp=now, duration=3, data={"cat": ["Work"]}),
+        Event(timestamp=now, duration=4, data={"cat": ("Work",)}),
+    ]
+    merged_seqs = merge_events_by_keys(seqs, ["cat"])
+    assert len(merged_seqs) == 1
+    assert merged_seqs[0].duration.total_seconds() == 7
+
+    # IntEnum and plain int with same value merge into one group (matching json.dumps)
+    enums = [
+        Event(timestamp=now, duration=5, data={"code": _Code.ONE}),
+        Event(timestamp=now, duration=6, data={"code": 1}),
+    ]
+    merged_enums = merge_events_by_keys(enums, ["code"])
+    assert len(merged_enums) == 1
+    assert merged_enums[0].duration.total_seconds() == 11
+
+

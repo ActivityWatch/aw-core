@@ -1,7 +1,8 @@
 import copy
 import json
 import logging
-from typing import Any, Dict, List
+import math
+from typing import Any, Dict, List, Optional
 
 from aw_core.models import Event
 
@@ -20,27 +21,71 @@ def _non_json_key(value: Any) -> Dict[str, str]:
 _SCALAR_TYPES = (str, int, float, bool, type(None))
 
 
+def _canonical_scalar_key(v: Any) -> Optional[Any]:
+    """Return a canonical hashable key for JSON scalar values (including stdlib
+    subclasses like IntEnum / StrEnum), or None if `v` needs general handling.
+
+    Preserves JSON serialization semantics:
+    - ``1``, ``1.0``, and ``True`` stay distinct (tagged by JSON scalar kind).
+    - ``-0.0`` and ``0.0`` stay distinct (``json.dumps`` emits ``"-0.0"`` vs ``"0.0"``).
+    - ``IntEnum`` / ``StrEnum`` / numeric subclasses normalize to their JSON primitive.
+    - Non-finite floats (``NaN``, ``Inf``) return ``None`` to delegate to ``json.dumps``.
+    """
+    t = type(v)
+    if t is str:
+        return (1, v)
+    if t is int:
+        return (2, v)
+    if t is float:
+        if not math.isfinite(v):
+            return None
+        if v == 0.0:
+            return (3, 0.0, math.copysign(1.0, v) < 0.0)
+        return (3, v)
+    if t is bool:
+        return (4, v)
+    if v is None:
+        return (0, None)
+    # Handle subclasses (e.g. StrEnum, IntEnum, float subclasses). Check bool
+    # before int because bool subclasses int.
+    if isinstance(v, bool):
+        return (4, bool(v))
+    if isinstance(v, int):
+        return (2, int(v))
+    if isinstance(v, float):
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None
+        if fv == 0.0:
+            return (3, 0.0, math.copysign(1.0, fv) < 0.0)
+        return (3, fv)
+    if isinstance(v, str):
+        return (1, str(v))
+    return None
+
+
 def _fast_composite_key(values: List[Any]) -> Any:
     """Build a hashable key matching ``json.dumps(values, sort_keys=True)`` for
-    common JSON scalar / list-of-str values (including ``$category``), falling
-    back to ``json.dumps`` for nested dicts or non-JSON objects.
+    common JSON scalars and flat lists/tuples of scalars (including ``$category``),
+    falling back to ``json.dumps`` for nested dicts/lists or non-JSON objects.
 
-    Tagging each element with its exact ``type`` keeps ``1``, ``1.0``, and
-    ``True`` distinct (matching JSON serialization).
+    Lists and tuples of flat scalars use the exact same key format (matching
+    JSON arrays), so ``["Work"]`` and ``("Work",)`` never split into separate
+    groups, and fast-path keys can never collide with nested fallback keys.
     """
     parts: List[Any] = []
     for v in values:
-        t = type(v)
-        if t is str:
-            parts.append((str, v))
-        elif t is float:
-            if v != v:  # NaN: delegate to json.dumps so NaN keys group like json.dumps
-                return json.dumps(values, sort_keys=True, default=_non_json_key)
-            parts.append((float, v))
-        elif t in (int, bool, type(None)):
-            parts.append((t, v))
-        elif t is list and all(type(x) is str for x in v):
-            parts.append((list, tuple(v)))
+        sk = _canonical_scalar_key(v)
+        if sk is not None:
+            parts.append(sk)
+        elif isinstance(v, (list, tuple)):
+            seq_parts: List[Any] = []
+            for item in v:
+                item_key = _canonical_scalar_key(item)
+                if item_key is None:
+                    return json.dumps(values, sort_keys=True, default=_non_json_key)
+                seq_parts.append(item_key)
+            parts.append((5, tuple(seq_parts)))
         else:
             return json.dumps(values, sort_keys=True, default=_non_json_key)
     return tuple(parts)

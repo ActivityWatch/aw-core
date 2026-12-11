@@ -138,6 +138,10 @@ def _data_key(e: Event) -> Tuple[Any, bool]:
         t = type(v)
         if t is str:
             items.append((k, v))
+        elif isinstance(v, str):
+            # Preserve string subclasses (e.g. StrEnum) identically to Rule.match,
+            # which checks `isinstance(v, str)`.
+            items.append((k, str(v)))
         elif t not in (int, float, bool, type(None)):
             # Non-scalar values (lists/dicts/arbitrary objects): verify JSON
             # serializability so non-JSON objects are never memoized globally.
@@ -169,7 +173,7 @@ _PREFILTER_BATCH_SIZE = 64
 # (?i)/(?m)/(?s)/(?x)/(?a)/(?u), or conditional groups cannot be safely embedded
 # inside a combined alternation `(?:p1)|(?:p2)`.
 _UNSAFE_COMBINED_RE = re.compile(
-    r"\\(?:[1-9]|g<)|\([?][P=]|(?<!\\)\(\?[aiLmsux]+(?:-[imsx]+)?\)"
+    r"\\(?:[1-9]|g<)|\([?][P=(]|(?<!\\)\(\?[aiLmsux]+(?:-[imsx]+)?\)"
 )
 _REGEX_META_RE = re.compile(r"[.^$*+?{}\[\]\\()]")
 
@@ -301,17 +305,27 @@ def _matching(data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool) ->
                 if all_joined is None:
                     all_joined = "\x00".join(values)
                 if ignore_case:
-                    if all_joined_lower is None:
-                        all_joined_lower = all_joined.lower()
-                    hay = all_joined_lower
+                    # Only apply ASCII lowercasing prefilter to pure-ASCII text so
+                    # Unicode re.IGNORECASE equivalences (e.g. 'ſ' matching 's')
+                    # still run through Python's regex engine.
+                    if all_joined.isascii():
+                        if all_joined_lower is None:
+                            all_joined_lower = all_joined.lower()
+                        if not any(lit in all_joined_lower for lit in lit_prefilter):
+                            continue
                 else:
-                    hay = all_joined
+                    if not any(lit in all_joined for lit in lit_prefilter):
+                        continue
             else:
                 hay = "\x00".join(values)
                 if ignore_case:
-                    hay = hay.lower()
-            if not any(lit in hay for lit in lit_prefilter):
-                continue
+                    if hay.isascii():
+                        hay_lower = hay.lower()
+                        if not any(lit in hay_lower for lit in lit_prefilter):
+                            continue
+                else:
+                    if not any(lit in hay for lit in lit_prefilter):
+                        continue
         elif rx_prefilter is not None:
             if not any(rx_prefilter(v) for v in values):
                 continue
