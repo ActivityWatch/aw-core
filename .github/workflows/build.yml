@@ -38,6 +38,16 @@ jobs:
         cache-dependency-path: |
           pyproject.toml
           poetry.lock
+    - name: Cache Poetry packages
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/pypoetry
+          ~/Library/Caches/pypoetry
+          ~/AppData/Local/pypoetry/Cache
+        key: poetry-${{ runner.os }}-py${{ matrix.python_version }}-${{ hashFiles('poetry.lock') }}
+        restore-keys: |
+          poetry-${{ runner.os }}-py${{ matrix.python_version }}-
     - name: Install dependencies
       shell: bash
       run: |
