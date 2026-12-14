@@ -123,7 +123,7 @@ def _data_key(e: Event) -> Tuple[Any, bool]:
         it = iter(data.items())
         k1, v1 = next(it)
         k2, v2 = next(it)
-        if type(v1) is str and type(v2) is str:
+        if type(k1) is str and type(k2) is str and type(v1) is str and type(v2) is str:
             return (((k1, v1), (k2, v2)) if k1 <= k2 else ((k2, v2), (k1, v1))), True
     elif n == 1:
         k1, v1 = next(iter(data.items()))
@@ -150,7 +150,12 @@ def _data_key(e: Event) -> Tuple[Any, bool]:
             except TypeError:
                 return str(id(data)), False
     if len(items) > 1:
-        items.sort()
+        try:
+            items.sort()
+        except TypeError:
+            # Mixed non-comparable dict key types (e.g. int and str): match
+            # the old json.dumps(sort_keys=True) TypeError fallback.
+            return str(id(data)), False
     return tuple(items), stable
 
 

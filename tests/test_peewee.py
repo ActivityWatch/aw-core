@@ -297,3 +297,41 @@ def test_merge_events_by_keys_json_equivalence_edges():
     assert merged_enums[0].duration.total_seconds() == 11
 
 
+def test_naive_iso_string_timestamp_defaults_to_utc_without_warning(caplog):
+    """Naive ISO strings match iso8601.parse_date(): default UTC with no warning."""
+    import logging
+    from datetime import timezone
+
+    from aw_core.models import Event
+
+    with caplog.at_level(logging.WARNING, logger="aw_core.models"):
+        ev = Event(timestamp="2026-06-01T12:00:00", duration=1, data={})
+    assert ev.timestamp.tzinfo == timezone.utc
+    assert not any("timestamp without timezone" in r.message for r in caplog.records)
+
+
+def test_classify_handles_mixed_non_string_dict_keys():
+    """Mixed incomparable dict keys in event.data must not raise TypeError in _data_key."""
+    from datetime import datetime, timezone
+
+    from aw_core.models import Event
+    from aw_transform.classify import Rule, categorize, tag
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    # Test both 2-entry fast path and >2-entry general path with mixed key types.
+    events = [
+        Event(timestamp=now, duration=1, data={1: "alpha", "b": "beta"}),
+        Event(timestamp=now, duration=1, data={1: "alpha", "b": "beta", 2: "gamma"}),
+    ]
+    cat_rules = [(["Hit"], Rule({"type": "regex", "regex": "beta"}))]
+    out = categorize(events, cat_rules)
+    assert out[0].data["$category"] == ["Hit"]
+    assert out[1].data["$category"] == ["Hit"]
+
+    tag_rules = [("t1", Rule({"type": "regex", "regex": "gamma"}))]
+    out_tags = tag(events, tag_rules)
+    assert out_tags[0].data["$tags"] == []
+    assert out_tags[1].data["$tags"] == ["t1"]
+
+
+

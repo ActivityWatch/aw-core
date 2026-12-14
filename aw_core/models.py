@@ -35,6 +35,10 @@ def _timestamp_parse(ts_in: ConvertibleTimestamp) -> datetime:
             ts = datetime.fromisoformat(
                 ts_in[:-1] + "+00:00" if ts_in.endswith(("Z", "z")) else ts_in
             )
+            # Match iso8601.parse_date(), which defaults naive ISO strings to UTC
+            # without emitting the naive-datetime warning below.
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
         except ValueError:
             ts = iso8601.parse_date(ts_in)
     else:
