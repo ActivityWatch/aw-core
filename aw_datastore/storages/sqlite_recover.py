@@ -41,8 +41,21 @@ def auto_recover_enabled() -> bool:
     return val not in {"0", "false", "no", "off"}
 
 
+def _is_lock_error(exc: sqlite3.Error) -> bool:
+    """True for SQLITE_BUSY / SQLITE_LOCKED: the file is in use, not damaged."""
+    code = getattr(exc, "sqlite_errorcode", None)  # Python 3.11+
+    if code is not None:
+        return code & 0xFF in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED (+ extended)
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
+
 def is_sqlite_healthy(path: str) -> bool:
-    """Return True if path is missing (will be created) or PRAGMA quick_check is ok."""
+    """Return True if path is missing (will be created) or PRAGMA quick_check is ok.
+
+    Raises SqliteRecoverError if another connection holds the file locked, since
+    the check could not run and the file must not be treated as malformed.
+    """
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return True
     try:
@@ -56,7 +69,12 @@ def is_sqlite_healthy(path: str) -> bool:
             return bool(row) and str(row[0]).lower() == "ok"
         finally:
             con.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if _is_lock_error(exc):
+            raise SqliteRecoverError(
+                f"Could not check {path}: the database is locked by another "
+                f"process ({exc}). It was left as it is."
+            ) from exc
         return False
 
 
