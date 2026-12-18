@@ -451,3 +451,29 @@ def test_flood_nested_event_keeps_input_events_unmodified_and_ids():
     assert [e.id for e in flooded] == [7, 8, 7]
     assert outer.duration == timedelta(seconds=10)
     assert outer.timestamp == outer_ts
+
+
+def test_flood_sequential_disjoint_events_run_a_single_pass(monkeypatch):
+    # Touching, non-overlapping events leave an expired entry buried in the
+    # sweep heap; that must not count as an overlap and trigger a re-pass.
+    import sys
+
+    # aw_transform.flood is the function; the module lives in sys.modules.
+    flood_module = sys.modules[flood.__module__]
+
+    calls = []
+    real = flood_module._flood_pass
+
+    def counting(events, pulsetime):
+        calls.append(1)
+        return real(events, pulsetime)
+
+    monkeypatch.setattr(flood_module, "_flood_pass", counting)
+    events = [
+        Event(timestamp=now + i * 10 * td1s, duration=10, data={"a": i})
+        for i in range(4)
+    ]
+
+    flood_module.flood(events)
+
+    assert len(calls) == 1

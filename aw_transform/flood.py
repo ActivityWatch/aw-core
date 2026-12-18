@@ -179,7 +179,15 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
     # (start, end, winner) per elementary interval, adjacent equal-data
     # intervals already joined.
     pieces: List[Tuple[datetime, datetime, Event]] = []
+    # An overlap exists iff an event starts before an earlier-starting one ends.
+    # (len(active) can't tell: expired entries stay buried in the lazy heap.)
     overlapped = False
+    max_end = None
+    for _idx, start, end, _e in by_start:
+        if max_end is not None and start < max_end:
+            overlapped = True
+            break
+        max_end = end if max_end is None else max(max_end, end)
     for t_start, t_end in zip(boundaries, boundaries[1:]):
         while pos < n and by_start[pos][1] <= t_start:
             idx, _start, end, event = by_start[pos]
@@ -190,7 +198,6 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
         if not active:
             continue
         winner = active[0][2]
-        overlapped = overlapped or len(active) > 1
         if pieces and pieces[-1][1] == t_start and pieces[-1][2].data == winner.data:
             pieces[-1] = (pieces[-1][0], t_end, pieces[-1][2])
         else:
