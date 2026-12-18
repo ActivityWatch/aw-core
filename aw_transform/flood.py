@@ -1,6 +1,7 @@
+import heapq
 import logging
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from aw_core.models import Event
 
@@ -134,41 +135,52 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
                 e2.duration = e2_end - midpoint
 
     # Pairwise flooding can mutate an event after its previous pair has already
-    # been processed. Normalize the final stream so downstream consumers never
-    # double-count overlapping time, and adjacent equal-data events are merged.
-    # For differing data, the later event wins.
-    #
-    # Touching (not only overlapping) equal-data events are merged since the
-    # pairwise pass leaves a merged-away event as a zero-duration placeholder at
-    # the end of the merged event, so a chain of equal-data events can come out
-    # as adjacent pieces.
-    def _needs_merge(previous: Event, event: Event) -> bool:
-        previous_end = previous.timestamp + previous.duration
-        return previous_end > event.timestamp or (
-            previous_end == event.timestamp and previous.data == event.data
-        )
+    # been processed, and a shorter nested event with differing data leaves the
+    # outer event's tail after it. Normalize with a sweep-line pass so
+    # downstream consumers never double-count overlapping time, outer tails
+    # resume once an inner event ends, and adjacent equal-data pieces merge.
+    # For differing data, the later event in the ordered stream wins.
+    positive_events = [
+        (idx, e.timestamp, e.timestamp + e.duration, e)
+        for idx, e in enumerate(events)
+        if e.duration > timedelta(0)
+    ]
+    if not positive_events:
+        return []
+
+    boundaries = sorted(
+        {t for _idx, start, end, _e in positive_events for t in (start, end)}
+    )
+    by_start = sorted(positive_events, key=lambda item: (item[1], item[0]))
+    active: List[Tuple[int, datetime, Event]] = []
+    pos = 0
+    n = len(by_start)
 
     normalized: List[Event] = []
-    for event in (e for e in events if e.duration > timedelta(0)):
-        while normalized and _needs_merge(normalized[-1], event):
-            previous = normalized[-1]
-
-            if previous.data == event.data:
-                end = max(
-                    previous.timestamp + previous.duration,
-                    event.timestamp + event.duration,
-                )
-                previous.duration = end - previous.timestamp
-                break
-
-            previous.duration = event.timestamp - previous.timestamp
-            if previous.duration <= timedelta(0):
-                normalized.pop()
-                continue
-
-            normalized.append(event)
-            break
+    for t_start, t_end in zip(boundaries, boundaries[1:]):
+        while pos < n and by_start[pos][1] <= t_start:
+            idx, _start, end, event = by_start[pos]
+            heapq.heappush(active, (-idx, end, event))
+            pos += 1
+        while active and active[0][1] <= t_start:
+            heapq.heappop(active)
+        if not active:
+            continue
+        winner = active[0][2]
+        if (
+            normalized
+            and normalized[-1].timestamp + normalized[-1].duration == t_start
+            and normalized[-1].data == winner.data
+        ):
+            normalized[-1].duration = t_end - normalized[-1].timestamp
         else:
-            normalized.append(event)
+            normalized.append(
+                Event(
+                    id=winner.id,
+                    timestamp=t_start,
+                    duration=t_end - t_start,
+                    data=dict(winner.data),
+                )
+            )
 
     return normalized

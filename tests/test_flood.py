@@ -306,7 +306,13 @@ def test_flood_negative_duration_events_are_dropped():
     ]
 
     # A lone negative-duration event must not survive either.
-    assert flood([Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})], pulsetime=5) == []
+    assert (
+        flood(
+            [Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})],
+            pulsetime=5,
+        )
+        == []
+    )
 
 
 def test_flood_preserves_standalone_zero_duration_bridge():
@@ -363,3 +369,36 @@ def test_flood_zero_marker_inside_merged_equal_data_span_is_skipped():
     without_marker = flood([events[0], events[1], events[3]])
     assert flood(events) == without_marker
     assert sum((e.duration for e in flood(events)), timedelta()) == 13 * td1s
+
+
+def test_flood_preserves_outer_tail_after_nested_differing_event():
+    # Regression test for ActivityWatch/aw-core#230
+    events = [
+        Event(timestamp=now, duration=600, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+    ]
+    flooded = flood(events)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=400, data={"url": "a"}),
+    ]
+    assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
+    assert flood(flooded) == flooded
+
+
+def test_flood_preserves_outer_tail_across_multiple_and_doubly_nested_events():
+    events = [
+        Event(timestamp=now, duration=600, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=300, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=50, data={"url": "c"}),
+    ]
+    flooded = flood(events)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=50, data={"url": "c"}),
+        Event(timestamp=now + 250 * td1s, duration=150, data={"url": "b"}),
+        Event(timestamp=now + 400 * td1s, duration=200, data={"url": "a"}),
+    ]
+    assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
