@@ -306,7 +306,13 @@ def test_flood_negative_duration_events_are_dropped():
     ]
 
     # A lone negative-duration event must not survive either.
-    assert flood([Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})], pulsetime=5) == []
+    assert (
+        flood(
+            [Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})],
+            pulsetime=5,
+        )
+        == []
+    )
 
 
 def test_flood_preserves_standalone_zero_duration_bridge():
@@ -363,3 +369,111 @@ def test_flood_zero_marker_inside_merged_equal_data_span_is_skipped():
     without_marker = flood([events[0], events[1], events[3]])
     assert flood(events) == without_marker
     assert sum((e.duration for e in flood(events)), timedelta()) == 13 * td1s
+
+
+def test_flood_preserves_outer_tail_after_nested_differing_event():
+    # Regression test for ActivityWatch/aw-core#230
+    events = [
+        Event(timestamp=now, duration=600, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+    ]
+    flooded = flood(events)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=400, data={"url": "a"}),
+    ]
+    assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
+    assert flood(flooded) == flooded
+
+
+def test_flood_preserves_outer_tail_across_multiple_and_doubly_nested_events():
+    events = [
+        Event(timestamp=now, duration=600, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=300, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=50, data={"url": "c"}),
+    ]
+    flooded = flood(events)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=50, data={"url": "c"}),
+        Event(timestamp=now + 250 * td1s, duration=150, data={"url": "b"}),
+        Event(timestamp=now + 400 * td1s, duration=200, data={"url": "a"}),
+    ]
+    assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
+
+
+def test_flood_fills_gap_after_resumed_outer_tail_and_is_idempotent():
+    # a's tail resumes at 200 and must bridge the 3s gap to d (pulsetime=5);
+    # the (b, d) neighbour pair alone is 403s apart and never fills it.
+    events = [
+        Event(timestamp=now, duration=600, data={"a": 0}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"b": 1}),
+        Event(timestamp=now + 603 * td1s, duration=1, data={"d": 2}),
+    ]
+
+    flooded = flood(events, pulsetime=5)
+
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"a": 0}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"b": 1}),
+        Event(timestamp=now + 200 * td1s, duration=401.5, data={"a": 0}),
+        Event(timestamp=now + 601.5 * td1s, duration=2.5, data={"d": 2}),
+    ]
+    assert flood(flooded, pulsetime=5) == flooded
+
+
+def test_flood_nested_event_with_fractional_millisecond_boundary():
+    start = now.replace(microsecond=0)
+    events = [
+        Event(timestamp=start, duration=10, data={"a": 0}),
+        Event(timestamp=start + td1s, duration=1.0005, data={"b": 1}),
+    ]
+
+    flooded = flood(events)
+
+    # No overlap between emitted pieces and the outer end is preserved.
+    assert len(flooded) == 3
+    for prev, nxt in zip(flooded, flooded[1:]):
+        assert prev.timestamp + prev.duration == nxt.timestamp
+    assert flooded[-1].timestamp + flooded[-1].duration == start + 10 * td1s
+    assert flood(flooded) == flooded
+
+
+def test_flood_nested_event_keeps_input_events_unmodified_and_ids():
+    outer = Event(id=7, timestamp=now, duration=10, data={"a": 0})
+    inner = Event(id=8, timestamp=now + 2 * td1s, duration=2, data={"b": 1})
+    outer_ts = outer.timestamp
+
+    flooded = flood([outer, inner])
+
+    assert [e.id for e in flooded] == [7, 8, 7]
+    assert outer.duration == timedelta(seconds=10)
+    assert outer.timestamp == outer_ts
+
+
+def test_flood_sequential_disjoint_events_run_a_single_pass(monkeypatch):
+    # Touching, non-overlapping events leave an expired entry buried in the
+    # sweep heap; that must not count as an overlap and trigger a re-pass.
+    import sys
+
+    # aw_transform.flood is the function; the module lives in sys.modules.
+    flood_module = sys.modules[flood.__module__]
+
+    calls = []
+    real = flood_module._flood_pass
+
+    def counting(events, pulsetime):
+        calls.append(1)
+        return real(events, pulsetime)
+
+    monkeypatch.setattr(flood_module, "_flood_pass", counting)
+    events = [
+        Event(timestamp=now + i * 10 * td1s, duration=10, data={"a": i})
+        for i in range(4)
+    ]
+
+    flood_module.flood(events)
+
+    assert len(calls) == 1
