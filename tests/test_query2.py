@@ -107,6 +107,23 @@ def test_query2_rejects_unclosed_collections(literal, message):
         query("test", f"RETURN = {literal};", start, start, mock_ds)
 
 
+@pytest.mark.parametrize(
+    "literal, message",
+    [
+        ("[" * 5000 + "]" * 5000, "nested too deeply"),
+        ('{"a":' * 5000 + "1" + "}" * 5000, "nested too deeply"),
+        ("9" * 5000, "Invalid integer"),
+        ("²", "Invalid integer"),
+    ],
+    ids=["deep-list", "deep-dict", "huge-integer", "superscript-digit"],
+)
+def test_query2_reports_extreme_literals_as_parse_errors(literal, message):
+    # These used to escape as a raw RecursionError or ValueError.
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException, match=message):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
 @pytest.mark.parametrize("literal", ["-", "--1", "-x", "- 1"])
 def test_query2_rejects_invalid_negative_integer_literals(literal):
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
