@@ -28,6 +28,26 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     See https://github.com/ActivityWatch/activitywatch/issues/124 for the data
     collection uncertainty that flooding is intended to handle.
     """
+    # Originally written in aw-research (see _flood_pass for the algorithm notes).
+    flooded, overlapped = _flood_pass(events, pulsetime)
+    # Bounded: each extra pass only fills gaps in already-disjoint output.
+    for _ in range(8):
+        if not overlapped:
+            break
+        again, _ = _flood_pass(flooded, pulsetime)
+        if again == flooded:
+            break
+        flooded = again
+    return flooded
+
+
+def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], bool]:
+    """One pairwise gap-filling pass plus normalization.
+
+    Returns the normalized events and whether any of them still overlapped
+    after the pairwise pass (so an outer tail may have been resumed, which the
+    pairwise pass never saw).
+    """
     # Originally written in aw-research: https://github.com/ActivityWatch/aw-analysis/blob/7da1f2cd8552f866f643501de633d74cdecab168/aw_analysis/flood.py
     # NOTE: This algorithm has a lot of smaller details that need to be
     #       carefully considered by anyone wishing to edit it, see:
@@ -146,7 +166,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
         if e.duration > timedelta(0)
     ]
     if not positive_events:
-        return []
+        return [], False
 
     boundaries = sorted(
         {t for _idx, start, end, _e in positive_events for t in (start, end)}
@@ -156,7 +176,10 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     pos = 0
     n = len(by_start)
 
-    normalized: List[Event] = []
+    # (start, end, winner) per elementary interval, adjacent equal-data
+    # intervals already joined.
+    pieces: List[Tuple[datetime, datetime, Event]] = []
+    overlapped = False
     for t_start, t_end in zip(boundaries, boundaries[1:]):
         while pos < n and by_start[pos][1] <= t_start:
             idx, _start, end, event = by_start[pos]
@@ -167,20 +190,44 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
         if not active:
             continue
         winner = active[0][2]
+        overlapped = overlapped or len(active) > 1
+        if pieces and pieces[-1][1] == t_start and pieces[-1][2].data == winner.data:
+            pieces[-1] = (pieces[-1][0], t_end, pieces[-1][2])
+        else:
+            pieces.append((t_start, t_end, winner))
+
+    # Emit. Event timestamps are truncated to milliseconds while durations keep
+    # microseconds, so a boundary shared by two pieces is truncated for both:
+    # the tail then starts exactly where the nested event ends instead of
+    # overlapping it. Only the end of a run keeps its exact end.
+    normalized: List[Event] = []
+    reused = set()
+    for i, (p_start, p_end, winner) in enumerate(pieces):
+        start = _truncate_ms(p_start)
+        contiguous = i + 1 < len(pieces) and pieces[i + 1][0] == p_end
+        end = _truncate_ms(p_end) if contiguous else p_end
+        if end <= start:
+            continue
         if (
             normalized
-            and normalized[-1].timestamp + normalized[-1].duration == t_start
+            and normalized[-1].timestamp + normalized[-1].duration == start
             and normalized[-1].data == winner.data
         ):
-            normalized[-1].duration = t_end - normalized[-1].timestamp
+            normalized[-1].duration = end - normalized[-1].timestamp
+            continue
+        if id(winner) in reused:
+            event = Event(id=winner.id, timestamp=start, data=dict(winner.data))
+            event.duration = end - start
         else:
-            normalized.append(
-                Event(
-                    id=winner.id,
-                    timestamp=t_start,
-                    duration=t_end - t_start,
-                    data=dict(winner.data),
-                )
-            )
+            # The first piece of an event reuses the copy made above.
+            reused.add(id(winner))
+            event = winner
+            event.timestamp = start
+            event.duration = end - start
+        normalized.append(event)
 
-    return normalized
+    return normalized, overlapped
+
+
+def _truncate_ms(t: datetime) -> datetime:
+    return t.replace(microsecond=t.microsecond // 1000 * 1000)

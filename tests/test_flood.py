@@ -402,3 +402,52 @@ def test_flood_preserves_outer_tail_across_multiple_and_doubly_nested_events():
         Event(timestamp=now + 400 * td1s, duration=200, data={"url": "a"}),
     ]
     assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
+
+
+def test_flood_fills_gap_after_resumed_outer_tail_and_is_idempotent():
+    # a's tail resumes at 200 and must bridge the 3s gap to d (pulsetime=5);
+    # the (b, d) neighbour pair alone is 403s apart and never fills it.
+    events = [
+        Event(timestamp=now, duration=600, data={"a": 0}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"b": 1}),
+        Event(timestamp=now + 603 * td1s, duration=1, data={"d": 2}),
+    ]
+
+    flooded = flood(events, pulsetime=5)
+
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"a": 0}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"b": 1}),
+        Event(timestamp=now + 200 * td1s, duration=401.5, data={"a": 0}),
+        Event(timestamp=now + 601.5 * td1s, duration=2.5, data={"d": 2}),
+    ]
+    assert flood(flooded, pulsetime=5) == flooded
+
+
+def test_flood_nested_event_with_fractional_millisecond_boundary():
+    start = now.replace(microsecond=0)
+    events = [
+        Event(timestamp=start, duration=10, data={"a": 0}),
+        Event(timestamp=start + td1s, duration=1.0005, data={"b": 1}),
+    ]
+
+    flooded = flood(events)
+
+    # No overlap between emitted pieces and the outer end is preserved.
+    assert len(flooded) == 3
+    for prev, nxt in zip(flooded, flooded[1:]):
+        assert prev.timestamp + prev.duration == nxt.timestamp
+    assert flooded[-1].timestamp + flooded[-1].duration == start + 10 * td1s
+    assert flood(flooded) == flooded
+
+
+def test_flood_nested_event_keeps_input_events_unmodified_and_ids():
+    outer = Event(id=7, timestamp=now, duration=10, data={"a": 0})
+    inner = Event(id=8, timestamp=now + 2 * td1s, duration=2, data={"b": 1})
+    outer_ts = outer.timestamp
+
+    flooded = flood([outer, inner])
+
+    assert [e.id for e in flooded] == [7, 8, 7]
+    assert outer.duration == timedelta(seconds=10)
+    assert outer.timestamp == outer_ts
