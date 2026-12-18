@@ -1,3 +1,4 @@
+import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
@@ -112,7 +113,14 @@ def test_query2_rejects_unclosed_collections(literal, message):
     [
         ("[" * 5000 + "]" * 5000, "nested too deeply"),
         ('{"a":' * 5000 + "1" + "}" * 5000, "nested too deeply"),
-        ("9" * 5000, "Invalid integer"),
+        pytest.param(
+            "9" * 5000,
+            "Invalid integer",
+            marks=pytest.mark.skipif(
+                not 0 < getattr(sys, "get_int_max_str_digits", int)() < 5000,
+                reason="this Python has no limit on integer length",
+            ),
+        ),
         ("²", "Invalid integer"),
     ],
     ids=["deep-list", "deep-dict", "huge-integer", "superscript-digit"],
