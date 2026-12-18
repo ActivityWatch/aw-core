@@ -1,3 +1,4 @@
+import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
@@ -102,6 +103,30 @@ def test_query2_signed_integer_literals(value):
 def test_query2_rejects_unclosed_collections(literal, message):
     # An unclosed list/dict used to parse with its last character dropped,
     # silently returning e.g. [1, 2] for "[1, 23".
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException, match=message):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
+@pytest.mark.parametrize(
+    "literal, message",
+    [
+        ("[" * 5000 + "]" * 5000, "nested too deeply"),
+        ('{"a":' * 5000 + "1" + "}" * 5000, "nested too deeply"),
+        pytest.param(
+            "9" * 5000,
+            "Invalid integer",
+            marks=pytest.mark.skipif(
+                not 0 < getattr(sys, "get_int_max_str_digits", int)() < 5000,
+                reason="this Python has no limit on integer length",
+            ),
+        ),
+        ("²", "Invalid integer"),
+    ],
+    ids=["deep-list", "deep-dict", "huge-integer", "superscript-digit"],
+)
+def test_query2_reports_extreme_literals_as_parse_errors(literal, message):
+    # These used to escape as a raw RecursionError or ValueError.
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     with pytest.raises(QueryParseException, match=message):
         query("test", f"RETURN = {literal};", start, start, mock_ds)

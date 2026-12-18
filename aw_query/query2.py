@@ -46,7 +46,13 @@ class QInteger(QToken):
 
     @staticmethod
     def parse(string: str, namespace: dict) -> QToken:
-        return QInteger(int(string))
+        try:
+            return QInteger(int(string))
+        except ValueError:
+            # Longer than Python's int conversion limit, or a digit int() rejects
+            raise QueryParseException(
+                f"Invalid integer: {string[:20]} ({len(string)} characters)"
+            ) from None
 
     @staticmethod
     def check(string: str):
@@ -423,7 +429,10 @@ def _parse_cached(statement: str):
     parsed = _parse_cache.get(statement)
     if parsed is None:
         logger.debug("Parsing: " + statement)
-        parsed = parse(statement, {})
+        try:
+            parsed = parse(statement, {})
+        except RecursionError:
+            raise QueryParseException("Query is nested too deeply") from None
         _parse_cache.put(statement, parsed, weight=len(statement))
     return parsed
 
