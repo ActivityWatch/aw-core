@@ -79,6 +79,11 @@ class Event(dict):
                 f"operator not supported between instances of '{type(self)}' and '{type(other)}'"
             )
 
+    def __ne__(self, other: object) -> bool:
+        # dict.__ne__ would compare every key including id, so define it from
+        # __eq__ to keep == and != consistent
+        return not self.__eq__(other)
+
     def __lt__(self, other: object) -> bool:
         if isinstance(other, Event):
             return self.timestamp < other.timestamp
