@@ -389,6 +389,13 @@ def _compile_rules(function: str, classes: list) -> tuple:
 @q2_typecheck
 def q2_categorize(events: list, classes: list):
     rules_key, compiled = _compile_rules("categorize", classes)
+    # Category names are lists of strings, like in aw-server-rust. A string name
+    # would otherwise be split into one category level per character.
+    for name, _ in compiled:
+        if not isinstance(name, list) or not all(isinstance(n, str) for n in name):
+            raise QueryFunctionException(
+                f"category name must be a list of strings, got {type(name).__name__}: {name!r}"
+            )
     return categorize(_copy_events(events), compiled, rules_key=rules_key)
 
 
