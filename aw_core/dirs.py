@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from functools import wraps
 from typing import Callable, Optional
@@ -10,6 +11,10 @@ GetDirFunc = Callable[[Optional[str]], str]
 _DEFAULT_APPNAME = "activitywatch"
 _TESTING_PROFILE = "testing"
 _TESTING_APPNAME = f"{_DEFAULT_APPNAME}-{_TESTING_PROFILE}"
+
+# Same rule as aw-server-rust's `validate_profile` and the other components, so
+# a profile is always a safe path segment.
+_PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 
 # Filenames that mark a machine as still using the pre-profile shared-root
 # testing layout (ActivityWatch/activitywatch#1399). Keep this list specific:
@@ -27,8 +32,18 @@ _LEGACY_TESTING_FILENAME_MARKERS = (
 
 
 def get_profile() -> str:
-    """Return the active ``AW_PROFILE`` value, or ``""`` for the default profile."""
-    return os.environ.get("AW_PROFILE", "") or ""
+    """Return the active ``AW_PROFILE`` value, or ``""`` for the default profile.
+
+    Raises ``ValueError`` for a name that isn't usable, rather than letting
+    something like ``../..`` move the data out of the ``activitywatch-*`` dirs.
+    """
+    profile = os.environ.get("AW_PROFILE", "")
+    if profile and not _PROFILE_RE.fullmatch(profile):
+        raise ValueError(
+            f"Invalid profile name {profile!r}: expected lowercase alphanumeric "
+            "with '-' or '_', at most 32 characters"
+        )
+    return profile
 
 
 def _new_testing_root_exists() -> bool:

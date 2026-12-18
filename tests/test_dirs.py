@@ -96,6 +96,23 @@ class TestGetAppname:
         with patch.dict(os.environ, {"AW_PROFILE": "myproject"}):
             assert _get_appname() == "activitywatch-myproject"
 
+    @pytest.mark.parametrize("profile", ["my-profile", "profile_1", "1", "a" * 32])
+    def test_valid_names_are_accepted(self, fake_dirs, profile):
+        with patch.dict(os.environ, {"AW_PROFILE": profile}):
+            assert _get_appname() == f"activitywatch-{profile}"
+
+    @pytest.mark.parametrize(
+        "profile",
+        ["../..", "..", "a/b", "a\\b", "Research", "a b", "-a", "a" * 33, "a\n"],
+    )
+    def test_unsafe_names_are_rejected(self, fake_dirs, profile):
+        """Same rule as the other components; nothing may be created on disk."""
+        with patch.dict(os.environ, {"AW_PROFILE": profile}):
+            for get_dir in (get_data_dir, get_config_dir, get_cache_dir):
+                with pytest.raises(ValueError, match="Invalid profile name"):
+                    get_dir("aw-server")
+        assert list(fake_dirs["root"].iterdir()) == []
+
 
 # ---------------------------------------------------------------------------
 # testing-root fallback (ActivityWatch/activitywatch#1399)
