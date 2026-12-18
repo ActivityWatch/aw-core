@@ -182,7 +182,7 @@ def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], boo
     # An overlap exists iff an event starts before an earlier-starting one ends.
     # (len(active) can't tell: expired entries stay buried in the lazy heap.)
     overlapped = False
-    max_end = None
+    max_end: Optional[datetime] = None
     for _idx, start, end, _e in by_start:
         if max_end is not None and start < max_end:
             overlapped = True
