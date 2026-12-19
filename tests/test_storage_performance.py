@@ -90,6 +90,16 @@ def test_replace_is_bucket_scoped_and_reports_missing_events(store):
     assert a.get(1)[0].timestamp == replacement.timestamp
 
 
+def test_replace_last_is_bucket_scoped(store):
+    # Two watchers often have a latest event ending at the same time.
+    a, b = create(store, "a"), create(store, "b")
+    a.insert(event(label="a"))
+    b.insert(event(label="b"))
+    b.replace_last(event(duration=2, label="b-new"))
+    assert [e.data["label"] for e in a.get()] == ["a"]
+    assert [e.data["label"] for e in b.get()] == ["b-new"]
+
+
 def test_replace_does_not_select_event_first(store):
     if store.storage_strategy.sid == "memory":
         return

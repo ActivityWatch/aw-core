@@ -1,9 +1,11 @@
+import functools
 import json
 import logging
 import os
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional, TypeVar, cast
 
 from aw_core.dirs import get_data_dir, legacy_testing_suffix
 from aw_core.models import Event
@@ -11,6 +13,8 @@ from aw_core.models import Event
 from .abstract import AbstractStorage
 
 logger = logging.getLogger(__name__)
+
+F = TypeVar("F", bound=Callable[..., Any])
 
 LATEST_VERSION = 1
 
@@ -65,6 +69,17 @@ def _rows_to_events(rows: Iterable) -> List[Event]:
     return events
 
 
+def _locked(f: F) -> F:
+    """Run a method while holding the storage's connection lock."""
+
+    @functools.wraps(f)
+    def g(self, *args, **kwargs):
+        with self._lock:
+            return f(self, *args, **kwargs)
+
+    return cast(F, g)
+
+
 class SqliteStorage(AbstractStorage):
     sid = "sqlite"
 
@@ -84,7 +99,12 @@ class SqliteStorage(AbstractStorage):
             filepath = os.path.join(data_dir, filename)
 
         new_db_file = not os.path.exists(filepath)
-        self.conn = sqlite3.connect(filepath)
+        self._filepath = filepath
+        # aw-server calls us from several request threads. They share this one
+        # connection (and its lazily committed transaction), so every use of it
+        # has to hold the lock. Reentrant, since methods call each other.
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(filepath, check_same_thread=False)
         logger.info(f"Using database file: {filepath}")
 
         # Create tables
@@ -93,7 +113,10 @@ class SqliteStorage(AbstractStorage):
         self.conn.execute(INDEX_BUCKETS_TABLE_ID)
         self.conn.execute(INDEX_EVENTS_TABLE_STARTTIME)
         self.conn.execute(INDEX_EVENTS_TABLE_ENDTIME)
-        self.conn.execute("PRAGMA journal_mode=WAL;")
+        # SQLite answers with the mode it ended up in, which isn't WAL for
+        # in-memory databases and filesystems without shared memory.
+        (mode,) = self.conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+        self._wal = mode == "wal"
         self.commit()
 
         if new_db_file and not ignore_migration_check:
@@ -106,6 +129,7 @@ class SqliteStorage(AbstractStorage):
         self.last_commit = datetime.now()
         self.num_uncommitted_statements = 0
 
+    @_locked
     def commit(self):
         """
         Useful for debugging and trying to lower the amount of
@@ -115,6 +139,7 @@ class SqliteStorage(AbstractStorage):
         self.last_commit = datetime.now()
         self.num_uncommitted_statements = 0
 
+    @_locked
     def conditional_commit(self, num_statements):
         """
         Only commit transactions if:
@@ -132,6 +157,7 @@ class SqliteStorage(AbstractStorage):
         else:
             self.commit()
 
+    @_locked
     def buckets(self):
         buckets = {}
         c = self.conn.cursor()
@@ -149,6 +175,7 @@ class SqliteStorage(AbstractStorage):
             }
         return buckets
 
+    @_locked
     def has_bucket(self, bucket_id: str) -> bool:
         return (
             self.conn.execute(
@@ -157,6 +184,7 @@ class SqliteStorage(AbstractStorage):
             is not None
         )
 
+    @_locked
     def buckets_with_last_updated(self):
         # Match get_events' ordering by endtime for this backend.
         rows = self.conn.execute(
@@ -185,19 +213,28 @@ class SqliteStorage(AbstractStorage):
             rows.close()
 
     def iter_events(self, bucket_id):
+        if not self._wal:
+            # A second connection would block writers, or not see the data.
+            yield from self.get_events(bucket_id, -1)
+            return
         self.commit()
-        cursor = self.conn.execute(
-            "SELECT id, starttime, endtime, datastr FROM events "
-            "WHERE bucketrow = (SELECT rowid FROM buckets WHERE id = ?) "
-            "AND endtime >= 0 AND starttime <= ? ORDER BY endtime DESC",
-            (bucket_id, MAX_TIMESTAMP),
-        )
+        # Read through a separate connection: holding the lock between yields
+        # would let a slow consumer (an export) block all other requests. WAL
+        # gives the reader a consistent snapshot while others keep writing.
+        conn = sqlite3.connect(self._filepath, check_same_thread=False)
         try:
+            cursor = conn.execute(
+                "SELECT id, starttime, endtime, datastr FROM events "
+                "WHERE bucketrow = (SELECT rowid FROM buckets WHERE id = ?) "
+                "AND endtime >= 0 AND starttime <= ? ORDER BY endtime DESC",
+                (bucket_id, MAX_TIMESTAMP),
+            )
             for row in cursor:
                 yield _rows_to_events([row])[0]
         finally:
-            cursor.close()
+            conn.close()
 
+    @_locked
     def create_bucket(
         self,
         bucket_id: str,
@@ -224,6 +261,7 @@ class SqliteStorage(AbstractStorage):
         self.commit()
         return self.get_metadata(bucket_id)
 
+    @_locked
     def update_bucket(
         self,
         bucket_id: str,
@@ -253,6 +291,7 @@ class SqliteStorage(AbstractStorage):
         self.commit()
         return self.get_metadata(bucket_id)
 
+    @_locked
     def delete_bucket(self, bucket_id: str):
         self.conn.execute(
             "DELETE FROM events WHERE bucketrow IN (SELECT rowid FROM buckets WHERE id = ?)",
@@ -263,6 +302,7 @@ class SqliteStorage(AbstractStorage):
         if cursor.rowcount != 1:
             raise ValueError("Bucket did not exist, could not delete")
 
+    @_locked
     def get_metadata(self, bucket_id: str):
         c = self.conn.cursor()
         res = c.execute(
@@ -283,6 +323,7 @@ class SqliteStorage(AbstractStorage):
         else:
             raise ValueError("Bucket did not exist, could not get metadata")
 
+    @_locked
     def insert_one(self, bucket_id: str, event: Event) -> Event:
         c = self.conn.cursor()
         starttime = event.timestamp.timestamp() * 1000000
@@ -297,6 +338,7 @@ class SqliteStorage(AbstractStorage):
         self.conditional_commit(1)
         return event
 
+    @_locked
     def insert_many(self, bucket_id, events: List[Event]) -> None:
         # FIXME: Is this true not only for peewee but sqlite aswell?
         # Chunking into lists of length 100 is needed here due to SQLITE_MAX_COMPOUND_SELECT
@@ -323,6 +365,7 @@ class SqliteStorage(AbstractStorage):
         self.conn.executemany(query, event_rows)
         self.conditional_commit(len(event_rows))
 
+    @_locked
     def replace_last(self, bucket_id, event):
         starttime = event.timestamp.timestamp() * 1000000
         endtime = starttime + (event.duration.total_seconds() * 1000000)
@@ -330,21 +373,24 @@ class SqliteStorage(AbstractStorage):
         query = """UPDATE events
                    SET starttime = ?, endtime = ?, datastr = ?
                    WHERE id = (
-                        SELECT id FROM events WHERE endtime =
-                            (SELECT max(endtime) FROM events WHERE bucketrow =
-                                (SELECT rowid FROM buckets WHERE id = ?) LIMIT 1))"""
+                        SELECT id FROM events WHERE bucketrow =
+                            (SELECT rowid FROM buckets WHERE id = ?)
+                        ORDER BY endtime DESC LIMIT 1)"""
         self.conn.execute(query, [starttime, endtime, datastr, bucket_id])
         self.conditional_commit(1)
         return True
 
+    @_locked
     def delete(self, bucket_id, event_id):
         query = (
             "DELETE FROM events "
             + "WHERE id = ? AND bucketrow = (SELECT b.rowid FROM buckets b WHERE b.id = ?)"
         )
         cursor = self.conn.execute(query, [event_id, bucket_id])
+        self.conditional_commit(1)
         return cursor.rowcount == 1
 
+    @_locked
     def replace(self, bucket_id, event_id, event) -> bool:
         starttime = event.timestamp.timestamp() * 1000000
         endtime = starttime + (event.duration.total_seconds() * 1000000)
@@ -363,6 +409,7 @@ class SqliteStorage(AbstractStorage):
             event.id = event_id
         return bool(cursor.rowcount)
 
+    @_locked
     def get_event(
         self,
         bucket_id: str,
@@ -383,6 +430,7 @@ class SqliteStorage(AbstractStorage):
         else:
             return None
 
+    @_locked
     def get_events(
         self,
         bucket_id: str,
@@ -409,6 +457,7 @@ class SqliteStorage(AbstractStorage):
         events = _rows_to_events(rows)
         return events
 
+    @_locked
     def get_eventcount(
         self,
         bucket_id: str,
