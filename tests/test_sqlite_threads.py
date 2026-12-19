@@ -56,7 +56,8 @@ def test_every_operation_works_from_another_thread(storage):
         assert len(storage.get_events("other", -1)) == 3
         assert len(list(storage.iter_events("other"))) == 3
         assert "last_updated" in storage.buckets_with_last_updated()["other"]
-        assert storage.delete("other", inserted.id)
+        deleted = storage.delete("other", inserted.id)
+        assert deleted
         storage.delete_bucket("other")
 
     in_new_thread(use_storage)
@@ -112,17 +113,32 @@ def test_iterator_can_be_closed_from_another_thread(storage):
     assert storage.get_eventcount("test") == 11
 
 
+def test_iterator_works_without_wal():
+    # In-memory databases can't use WAL, nor be opened by a second connection.
+    storage = SqliteStorage(testing=True, filepath=":memory:")
+    try:
+        create(storage, "test")
+        storage.insert_many("test", [event(i) for i in range(3)])
+        expected = storage.get_events("test", -1)
+        assert len(expected) == 3
+        assert list(storage.iter_events("test")) == expected
+    finally:
+        storage.conn.close()
+
+
 def test_delete_follows_the_commit_policy(storage, tmp_path):
     inserted = storage.insert_one("test", event())
     storage.commit()
     observer = sqlite3.connect(str(tmp_path / "threads.db"), isolation_level=None)
     try:
-        assert storage.delete("test", inserted.id)
+        deleted = storage.delete("test", inserted.id)
+        assert deleted
         assert storage.num_uncommitted_statements == 1
 
         kept = storage.insert_one("test", event(1))
         storage.enable_lazy_commit = False
-        assert storage.delete("test", kept.id)
+        deleted = storage.delete("test", kept.id)
+        assert deleted
         assert observer.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
     finally:
         observer.close()

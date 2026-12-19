@@ -113,7 +113,10 @@ class SqliteStorage(AbstractStorage):
         self.conn.execute(INDEX_BUCKETS_TABLE_ID)
         self.conn.execute(INDEX_EVENTS_TABLE_STARTTIME)
         self.conn.execute(INDEX_EVENTS_TABLE_ENDTIME)
-        self.conn.execute("PRAGMA journal_mode=WAL;")
+        # SQLite answers with the mode it ended up in, which isn't WAL for
+        # in-memory databases and filesystems without shared memory.
+        (mode,) = self.conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+        self._wal = mode == "wal"
         self.commit()
 
         if new_db_file and not ignore_migration_check:
@@ -210,6 +213,10 @@ class SqliteStorage(AbstractStorage):
             rows.close()
 
     def iter_events(self, bucket_id):
+        if not self._wal:
+            # A second connection would block writers, or not see the data.
+            yield from self.get_events(bucket_id, -1)
+            return
         self.commit()
         # Read through a separate connection: holding the lock between yields
         # would let a slow consumer (an export) block all other requests. WAL
