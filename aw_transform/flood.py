@@ -85,8 +85,10 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     # If negative gaps are smaller than this, prune them to become zero
     negative_gap_trim_thres = timedelta(seconds=0.1)
 
-    warned_about_negative_gap_safe = False
-    warned_about_negative_gap_unsafe = False
+    # Overlaps are logged at debug level: they are resolved here, and a stored one
+    # comes back in every query that covers it, so a warning floods the log.
+    logged_negative_gap_safe = False
+    logged_negative_gap_unsafe = False
 
     for e1, e2 in zip(events[:-1], events[1:]):
         gap = e2.timestamp - (e1.timestamp + e1.duration)
@@ -98,17 +100,18 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
             end = max(e1.timestamp + e1.duration, e2.timestamp + e2.duration)
             e1.timestamp, e1.duration = start, (end - start)
             e2.timestamp, e2.duration = end, timedelta(0)
-            if not warned_about_negative_gap_safe:
-                logger.warning(
+            if not logged_negative_gap_safe:
+                logger.debug(
                     f"Gap was of negative duration but could be safely merged ({gap.total_seconds()}s). This message will only show once per batch."
                 )
-                warned_about_negative_gap_safe = True
-        elif gap < -negative_gap_trim_thres and not warned_about_negative_gap_unsafe:
-            # Events with negative gap but differing data cannot be merged safely
-            logger.warning(
-                f"Gap was of negative duration and could NOT be safely merged ({gap.total_seconds()}s). This warning will only show once per batch."
+                logged_negative_gap_safe = True
+        elif gap < -negative_gap_trim_thres and not logged_negative_gap_unsafe:
+            # Events with negative gap but differing data cannot be merged safely,
+            # the normalization below resolves them.
+            logger.debug(
+                f"Gap was of negative duration and could NOT be safely merged ({gap.total_seconds()}s). This message will only show once per batch."
             )
-            warned_about_negative_gap_unsafe = True
+            logged_negative_gap_unsafe = True
             # logger.warning("Event 1 (id {}): {} {}".format(e1.id, e1.timestamp, e1.duration))
             # logger.warning("Event 2 (id {}): {} {}".format(e2.id, e2.timestamp, e2.duration))
         elif -negative_gap_trim_thres < gap <= timedelta(seconds=pulsetime):
