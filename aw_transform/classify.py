@@ -181,15 +181,18 @@ def _matching(
                 values = selected[keys] = [
                     v for v in (data.get(k) for k in keys) if isinstance(v, str)
                 ]
+        timed_out = False
         for v in values:
             matched = search(v)
-            if matched is None:
-                complete = False
-            elif matched:
+            if matched:
                 found.append(cls)
                 if first_only:
                     return found, complete
                 break
+            timed_out = timed_out or matched is None
+        else:
+            # Only a rule that matched none of the values can have missed one.
+            complete = complete and not timed_out
     return found, complete
 
 

@@ -73,6 +73,28 @@ def test_timeout_is_not_remembered_as_no_match(short_timeout, monkeypatch, trans
     assert event.data[key] == (name if transform is categorize else [name])
 
 
+@pytest.mark.parametrize("transform", [categorize, tag])
+def test_rule_that_matches_another_value_is_remembered(
+    short_timeout, monkeypatch, transform
+):
+    name = ["Slow"] if transform is categorize else "slow"
+    key = "$category" if transform is categorize else "$tags"
+    rules_key, classes = compile_rules([(name, {"regex": SLOW})])
+    pattern = classes[0][1].regex
+    searched = []
+    real = pattern.search
+    monkeypatch.setattr(
+        pattern, "search", lambda value: searched.append(value) or real(value)
+    )
+    for _ in range(2):
+        (event,) = _events(SLOW_VALUE)
+        event.data["app"] = "aaa"
+        transform([event], classes, rules_key)
+        assert event.data[key] == (name if transform is categorize else [name])
+    # The second query takes the result from the memo.
+    assert searched == [SLOW_VALUE, "aaa"]
+
+
 def test_slow_pattern_still_matches_other_values(short_timeout, caplog):
     pattern = TimedPattern(SLOW)
     for i in range(MAX_TIMEOUTS + 5):
