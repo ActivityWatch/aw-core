@@ -7,7 +7,7 @@ import re
 from aw_core import Event
 from aw_core.cache import LRUCache
 
-from .timed_regex import TimedPattern
+from .timed_regex import TimedPattern, any_may_match
 
 
 logger = logging.getLogger(__name__)
@@ -163,7 +163,8 @@ _Step = Tuple[Any, _Search, Optional[Tuple[str, ...]]]
 # A batch groups consecutive rules sharing (select_keys, ignore_case) with a fast
 # prefilter: either a tuple of pure-ASCII literal substrings (checked via C `in`
 # against a NUL-joined haystack) or a combined regex compiled with the batch's
-# uniform flags (preserving CPython sre's INFO prefix optimization).
+# uniform flags (preserving CPython sre's INFO prefix optimization, unless a rule in
+# it needs a time limit).
 _PlanBatch = Tuple[
     Optional[Tuple[str, ...]],  # literal prefilter substrings (all ASCII, no NUL)
     bool,  # ignore_case for literal prefilter
@@ -182,7 +183,9 @@ _UNSAFE_COMBINED_RE = re.compile(
 _REGEX_META_RE = re.compile(r"[.^$*+?{}\[\]\\()]")
 
 
-def _extract_ascii_literals(pattern: str, ignore_case: bool) -> Optional[Tuple[str, ...]]:
+def _extract_ascii_literals(
+    pattern: str, ignore_case: bool
+) -> Optional[Tuple[str, ...]]:
     """Return literal alternation substrings if `pattern` is pure literal(s), else None."""
     if not pattern or "\x00" in pattern or _REGEX_META_RE.search(pattern):
         return None
@@ -238,11 +241,8 @@ def _build_batches(steps: List[Tuple[Any, Rule]]) -> List[_PlanBatch]:
             else:
                 patterns = [rule.regex.pattern for _, rule in run]  # type: ignore[union-attr]
                 if not any(_UNSAFE_COMBINED_RE.search(p) for p in patterns):
-                    flags = (re.IGNORECASE if ignore_case else 0) | re.UNICODE
                     try:
-                        rx_prefilter = re.compile(
-                            "|".join(f"(?:{p})" for p in patterns), flags
-                        ).search
+                        rx_prefilter = any_may_match(patterns, ignore_case)
                     except re.error:
                         rx_prefilter = None
         batches.append((lit_prefilter, ignore_case, rx_prefilter, keys, step_items))
@@ -281,7 +281,7 @@ def _cached_plan(
 
 
 def _matching(
-    data: Dict[str, Any], plan: List[_Step], first_only: bool
+    data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool
 ) -> Tuple[list, bool]:
     """Classes whose rule matches any (selected) string value, like Rule.match.
 
@@ -298,7 +298,7 @@ def _matching(
     selected: Dict[Tuple[str, ...], List[str]] = {}
     found = []
     complete = True
-    for cls, search, keys in plan:
+    for lit_prefilter, ignore_case, rx_prefilter, keys, batch_steps in plan:
         if keys is None:
             values = all_values
         else:
@@ -307,18 +307,50 @@ def _matching(
                 values = selected[keys] = [
                     v for v in (data.get(k) for k in keys) if isinstance(v, str)
                 ]
-        timed_out = False
-        for v in values:
-            matched = search(v)
-            if matched:
-                found.append(cls)
-                if first_only:
-                    return found, complete
-                break
-            timed_out = timed_out or matched is None
-        else:
-            # Only a rule that matched none of the values can have missed one.
-            complete = complete and not timed_out
+        if not values:
+            continue
+        if lit_prefilter is not None:
+            if keys is None:
+                if all_joined is None:
+                    all_joined = "\x00".join(values)
+                if ignore_case:
+                    # Only apply ASCII lowercasing prefilter to pure-ASCII text so
+                    # Unicode re.IGNORECASE equivalences (e.g. 'ſ' matching 's')
+                    # still run through Python's regex engine.
+                    if all_joined.isascii():
+                        if all_joined_lower is None:
+                            all_joined_lower = all_joined.lower()
+                        if not any(lit in all_joined_lower for lit in lit_prefilter):
+                            continue
+                else:
+                    if not any(lit in all_joined for lit in lit_prefilter):
+                        continue
+            else:
+                hay = "\x00".join(values)
+                if ignore_case:
+                    if hay.isascii():
+                        hay_lower = hay.lower()
+                        if not any(lit in hay_lower for lit in lit_prefilter):
+                            continue
+                else:
+                    if not any(lit in hay for lit in lit_prefilter):
+                        continue
+        elif rx_prefilter is not None:
+            if not any(rx_prefilter(v) for v in values):
+                continue
+        for cls, search, _ in batch_steps:
+            timed_out = False
+            for v in values:
+                matched = search(v)
+                if matched:
+                    found.append(cls)
+                    if first_only:
+                        return found, complete
+                    break
+                timed_out = timed_out or matched is False
+            else:
+                # Only a rule that matched none of the values can have missed one.
+                complete = complete and not timed_out
     return found, complete
 
 

@@ -95,6 +95,29 @@ def test_rule_that_matches_another_value_is_remembered(
     assert searched == [SLOW_VALUE, "aaa"]
 
 
+@pytest.mark.parametrize("transform", [categorize, tag])
+def test_slow_rule_among_many(short_timeout, caplog, transform):
+    """From four rules on, they are tried as one combined pattern first, which is as slow as its slowest."""
+    rules = {"End": "!$", "Mail": "Thunder(bird)?", "Code": r"\bCode\b", "Slow": SLOW}
+    is_category = transform is categorize
+    rules_key, classes = compile_rules(
+        [([name] if is_category else name, {"regex": r}) for name, r in rules.items()]
+    )
+    titles = [SLOW_VALUE, "Thunderbird", "VS Code", "aaa", "other"]
+    started = time.monotonic()
+    events = transform(_events(*titles), classes, rules_key)
+    assert time.monotonic() - started < 5
+    found = ["End", "Mail", "Code", "Slow", None]
+    if is_category:
+        expected = [[name or "Uncategorized"] for name in found]
+    else:
+        expected = [[name] if name else [] for name in found]
+    assert [e.data["$category" if is_category else "$tags"] for e in events] == expected
+    # One warning, and it names the rule, not the combination.
+    assert [SLOW in r.getMessage() for r in caplog.records] == [True]
+    assert "Thunder" not in caplog.text
+
+
 def test_slow_pattern_still_matches_other_values(short_timeout, caplog):
     pattern = TimedPattern(SLOW)
     for i in range(MAX_TIMEOUTS + 5):
@@ -112,6 +135,16 @@ def test_other_threads_run_during_a_slow_match():
     # Had the match blocked this thread, it would be over by now.
     assert thread.is_alive()
     thread.join()
+
+
+def test_only_patterns_that_could_run_away_are_timed():
+    for harmless in ["GitHub|Stack Overflow", "report.*budget", r"\bCode\b"]:
+        assert isinstance(TimedPattern(harmless).search("x"), (re.Match, type(None)))
+        assert not hasattr(TimedPattern(harmless), "_regex")
+    # Each of these is slow with re on some text: a group in a repeat, repeats in a
+    # row, and groups in a row.
+    for risky in [SLOW, r"\w*\w*\w*$", "(a|aa)(a|aa)(a|aa)$"]:
+        assert hasattr(TimedPattern(risky), "_regex")
 
 
 def test_ignore_case():
