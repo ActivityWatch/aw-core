@@ -223,6 +223,112 @@ def test_filter_period_intersect_overlapping_filters():
         ]
 
 
+def test_filter_period_intersect_overlapping_events():
+    """An event nested in a longer one is kept after the longer one ran past a
+    filter event (ActivityWatch/aw-core#210, item 2)."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def ev(start, duration, title):
+        return Event(
+            timestamp=now + start * td1s,
+            duration=duration * td1s,
+            data={"title": title},
+        )
+
+    def summary(events):
+        return [
+            ((e.timestamp - now) / td1s, e.duration / td1s, e.data["title"])
+            for e in events
+        ]
+
+    # The issue's repro
+    res = filter_period_intersect(
+        [ev(0, 10, "long"), ev(2, 2, "short")], [ev(0, 3, ""), ev(5, 5, "")]
+    )
+    assert summary(res) == [(0, 3, "long"), (2, 1, "short"), (5, 5, "long")]
+
+    # Unsorted overlapping events, like concat() of two buckets
+    res = filter_period_intersect(
+        [ev(0, 4, "a"), ev(10, 10, "a"), ev(2, 10, "b"), ev(13, 1, "b")],
+        [ev(1, 2, ""), ev(5, 6, ""), ev(12, 3, "")],
+    )
+    assert summary(res) == [
+        (1, 2, "a"),
+        (2, 1, "b"),
+        (5, 6, "b"),
+        (10, 1, "a"),
+        (12, 3, "a"),
+        (13, 1, "b"),
+    ]
+
+
+def test_filter_period_intersect_overlapping_events_randomized():
+    """Each event keeps exactly the seconds covered by the filter events."""
+    import random
+
+    rng = random.Random(210)
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def sec(t):
+        return int((t - now) / td1s)
+
+    for _ in range(2000):
+        events = [
+            Event(
+                timestamp=now + rng.randrange(30) * td1s,
+                duration=rng.randrange(1, 16) * td1s,
+                data={"i": i},
+            )
+            for i in range(rng.randrange(1, 7))
+        ]
+        filters = [
+            Event(
+                timestamp=now + rng.randrange(30) * td1s,
+                duration=rng.randrange(1, 11) * td1s,
+            )
+            for _ in range(rng.randrange(1, 7))
+        ]
+        covered = {
+            t
+            for f in filters
+            for t in range(sec(f.timestamp), sec(f.timestamp + f.duration))
+        }
+        res = filter_period_intersect(events, filters)
+        for e in events:
+            span = set(range(sec(e.timestamp), sec(e.timestamp + e.duration)))
+            got = sum(r.duration / td1s for r in res if r.data["i"] == e.data["i"])
+            assert got == len(covered & span), (events, filters, res)
+
+
+def test_filter_period_intersect_redundant_filters_scale(monkeypatch):
+    """Nested filters must not be rescanned for every overlapping source."""
+    from timeslot import Timeslot
+
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+    n = 300
+    events = [Event(timestamp=now + i * td1s, duration=3 * n * td1s) for i in range(n)]
+    filters = [Event(timestamp=now, duration=2 * n * td1s)] + [
+        Event(timestamp=now + i * td1s, duration=td1s) for i in range(1, n)
+    ]
+    comparisons = 0
+    intersection = Timeslot.intersection
+
+    def counted_intersection(self, other):
+        nonlocal comparisons
+        comparisons += 1
+        return intersection(self, other)
+
+    monkeypatch.setattr(Timeslot, "intersection", counted_intersection)
+    result = filter_period_intersect(events, filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now + i * td1s, (2 * n - i) * td1s) for i in range(n)
+    ]
+    assert comparisons <= 2 * n
+
+
 def test_filter_period_intersect_zero_duration():
     """Zero-duration events within a filter event are kept, boundaries included."""
     now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
@@ -233,6 +339,27 @@ def test_filter_period_intersect_zero_duration():
         assert filter_period_intersect(to_filter, filter_with) == (
             to_filter if kept else []
         )
+
+
+def test_filter_period_intersect_nested_and_point_filters():
+    """Removing redundant filters preserves point slices and inclusive edges."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def ev(start, duration):
+        return Event(timestamp=now + start * td1s, duration=duration * td1s)
+
+    filters = [ev(0, 6), ev(2, 2), ev(6, 0), ev(8, 0)]
+    result = filter_period_intersect([ev(0, 10)], filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now, 6 * td1s),
+        (now + 6 * td1s, 0 * td1s),
+        (now + 8 * td1s, 0 * td1s),
+    ]
+    for offset in [0, 2, 4, 6, 8]:
+        point = ev(offset, 0)
+        assert filter_period_intersect([point], filters) == [point]
+    assert filter_period_intersect([ev(7, 0)], filters) == []
 
 
 def test_period_union_does_not_modify_inputs():

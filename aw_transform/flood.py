@@ -56,6 +56,12 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     span_start: Optional[datetime] = None
     span_end: Optional[datetime] = None
     for event in events:
+        # Negative durations are invalid (they can still be inserted, since
+        # Event's duration setter has no sign check). Rust drops them before
+        # the pairwise pass (aw-transform/src/flood.rs); do the same here, or
+        # the midpoint rule below would rewrite them into positive coverage.
+        if event.duration < timedelta(0):
+            continue
         event_end = event.timestamp + event.duration
         if visible_events and event.duration == timedelta(0):
             if (
