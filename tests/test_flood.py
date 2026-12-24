@@ -392,3 +392,18 @@ def test_flood_mixed_stream_preserves_ids_and_isolates_data():
     assert result[1].id == 3
     result[0].data["app"] = "mutated"
     assert d_a["app"] == "a"
+
+
+def test_flood_odd_millisecond_gap_leaves_no_overlap():
+    # The midpoint of a 1 ms gap is half a millisecond, and Event timestamps
+    # only hold whole ones.
+    result = flood(
+        [
+            Event(timestamp=now, duration=1, data={"app": "a"}),
+            Event(
+                timestamp=now + timedelta(seconds=1.001), duration=1, data={"app": "b"}
+            ),
+        ]
+    )
+    assert len(result) == 2
+    assert result[0].timestamp + result[0].duration == result[1].timestamp

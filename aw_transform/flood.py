@@ -7,6 +7,15 @@ from aw_core.models import Event
 logger = logging.getLogger(__name__)
 
 
+def _floor_ms(ts: datetime) -> datetime:
+    """Round down to milliseconds, as Event does with every timestamp.
+
+    It has to happen before overlaps are removed: rounding a start afterwards
+    moves it back into the event before it.
+    """
+    return ts.replace(microsecond=ts.microsecond // 1000 * 1000)
+
+
 def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     """Fill short gaps between events and merge nearby equal-data events.
 
@@ -109,7 +118,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
             end = e1_end if e1_end >= e2_end else e2_end
             e1[0] = start
             e1[1] = end - start
-            e2[0] = end
+            e2[0] = _floor_ms(end)
             e2[1] = zero
             if not warned_about_negative_gap_safe:
                 logger.warning(
@@ -130,7 +139,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
                 # the gap, matching the existing semantics for equal data.
                 if e1_dur >= e2_dur:
                     e1[1] = e2_end - e1_ts
-                    e2[0] = e2_end
+                    e2[0] = _floor_ms(e2_end)
                     e2[1] = zero
                 else:
                     e2[0] = e1_ts
@@ -141,7 +150,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
                 # either neighbour owns more of it, split it at the midpoint.
                 midpoint = e1_end + gap / 2
                 e1[1] = midpoint - e1_ts
-                e2[0] = midpoint
+                e2[0] = _floor_ms(midpoint)
                 e2[1] = e2_end - midpoint
 
     # Pairwise flooding can mutate an event after its previous pair has already
