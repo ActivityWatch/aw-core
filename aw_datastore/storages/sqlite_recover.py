@@ -442,6 +442,10 @@ _MAX_ROWID = 2**63 - 1
 _LINEAR_SKIPS = 256
 # A page holds far fewer rows than this. Pages spanning more rowids are sparse.
 _MAX_PROBES = 4096
+# Rowids that failed one after the other (about a second) before pages are only
+# read whole. With a damaged root page no rowid can be read, and trying each of
+# millions would hold up the start for minutes.
+_MAX_FAILED_PROBES = 20000
 
 
 def _varint(buf: bytes) -> int:
@@ -535,6 +539,7 @@ def _copy_rows_around_damage(
             logger.info("Row %s of %s not saved: %s", row[0], ident, exc)
 
     starts = [-_MAX_ROWID - 1, *_page_start_rowids(src)]
+    failed = 0
     try:
         for lo, after in zip(starts, [*starts[1:], _MAX_ROWID + 1]):
             hi = after - 1
@@ -544,6 +549,7 @@ def _copy_rows_around_damage(
                     if lo <= row[0] <= hi:
                         save(row)
                         seen.add(row[0])
+                failed = 0
                 if len(seen) == after - lo:
                     continue
             except sqlite3.Error as exc:
@@ -551,14 +557,17 @@ def _copy_rows_around_damage(
             if after - lo <= _MAX_PROBES:
                 # A bad cell can end the read above early, without an error.
                 for key in range(lo, after):
+                    if failed >= _MAX_FAILED_PROBES:
+                        break
                     if key in seen:
                         continue
                     try:
                         for row in rows(f"{select} = ?", key):
                             if row[0] == key:
                                 save(row)
+                        failed = 0
                     except sqlite3.Error:
-                        pass
+                        failed += 1
                 continue
             key = lo
             while key <= hi:

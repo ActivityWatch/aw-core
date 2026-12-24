@@ -683,6 +683,56 @@ def test_python_fallback_ends_on_a_half_written_page(tmp_path, monkeypatch):
     assert _recovered_events(path) == 2000 - lost
 
 
+def test_python_fallback_does_not_try_every_rowid_of_a_dead_table(
+    tmp_path, monkeypatch
+):
+    """With a damaged root page nothing is readable: one read per page is enough."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=5000)
+    con = sqlite3.connect(path)
+    (root,) = con.execute(
+        "SELECT rootpage FROM sqlite_master WHERE name = 'eventmodel'"
+    ).fetchone()
+    con.close()
+    # In a large file the level below the root still lists the pages.
+    starts = sqlite_recover._page_start_rowids(path)
+    monkeypatch.setattr(sqlite_recover, "_page_start_rowids", lambda _: starts)
+    _damage(path, (root - 1) * _PAGE, bytes(_PAGE))
+
+    opened = 0
+    open_ro = sqlite_recover._open_ro
+
+    def counting_open_ro(path):
+        nonlocal opened
+        opened += 1
+        return open_ro(path)
+
+    monkeypatch.setattr(sqlite_recover, "_open_ro", counting_open_ro)
+    monkeypatch.setattr(sqlite_recover, "_MAX_FAILED_PROBES", 100)
+    sqlite_recover._recover_with_python(path, str(tmp_path / "out.db"))
+    assert opened < 100 + len(starts) + 1100  # 1,024 for the two open-ended ranges
+
+
+def test_python_fallback_resumes_after_a_long_dead_stretch(tmp_path, monkeypatch):
+    """Giving up on single rowids must not cost the healthy pages that follow."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    monkeypatch.setattr(sqlite_recover, "_MAX_FAILED_PROBES", 50)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    leaves = _event_leaves(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    lost = 0
+    for leaf in leaves[5:15]:
+        lost += int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        _damage(path, leaf * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) == 2000 - lost
+
+
 def test_recovery_leaves_out_events_the_server_cannot_read(tmp_path):
     """One event with broken JSON makes every query on its bucket fail."""
     path = str(tmp_path / "a.db")
