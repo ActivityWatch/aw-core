@@ -23,11 +23,18 @@ _plan_cache = LRUCache(maxsize=16)
 # A year-long view over a high-cardinality history (many distinct window and
 # tab titles) has more distinct event data than a small memo holds. The memo
 # is LRU and each query walks the events in the same order, so an undersized
-# memo evicts every entry before it is used again and never hits. An entry is
-# about 220 bytes at typical title lengths, so a full memo is ~45 MB.
-_MEMO_MAXSIZE = 200_000
-_category_memo = LRUCache(maxsize=_MEMO_MAXSIZE)
-_tag_memo = LRUCache(maxsize=_MEMO_MAXSIZE)
+# memo evicts every entry before it is used again and never hits. The size is
+# bounded in bytes rather than entries, since keys carrying urls and long
+# titles are several times larger than plain app/title keys: an entry weighs
+# its key length plus ~200 bytes of overhead (measured ~220 bytes in total
+# for a 48-character key), and each memo is kept under ~48 MB.
+_MEMO_ENTRY_OVERHEAD = 200
+_category_memo = LRUCache(maxsize=200_000, max_weight=48_000_000)
+_tag_memo = LRUCache(maxsize=200_000, max_weight=48_000_000)
+
+
+def _memo_weight(key: str) -> int:
+    return len(key) + _MEMO_ENTRY_OVERHEAD
 
 
 def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
@@ -215,7 +222,7 @@ def categorize(
                 match = _matching(e.data, plan, first_only=True)
                 category = tuple(match[0]) if match else ("Uncategorized",)
                 if memo_key is not None:
-                    _category_memo.put(memo_key, category)
+                    _category_memo.put(memo_key, category, _memo_weight(key))
             cache[key] = category
         e.data["$category"] = list(category)
     return events
@@ -268,7 +275,7 @@ def tag(
             if tags is None:
                 tags = tuple(_sorted_tags(_matching(e.data, plan, first_only=False)))
                 if memo_key is not None:
-                    _tag_memo.put(memo_key, tags)
+                    _tag_memo.put(memo_key, tags, _memo_weight(key))
             cache[key] = tags
         e.data["$tags"] = list(tags)
     return events

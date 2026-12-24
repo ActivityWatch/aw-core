@@ -278,3 +278,6 @@ def test_memo_holds_more_than_50k_distinct_events(monkeypatch):
     second = categorize(fresh(), compiled, rules_key=rules_key)
     assert [e.data["$category"] for e in second] == expected
     assert calls == []
+    # Entries are weighed in bytes, so the memo's memory is bounded.
+    memo = classify._category_memo
+    assert memo.weight > len(memo) * classify._MEMO_ENTRY_OVERHEAD
