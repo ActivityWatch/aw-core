@@ -1,11 +1,13 @@
 import hashlib
 import json
 import logging
-from typing import Callable, Pattern, List, Iterable, Tuple, Dict, Optional, Any
+from typing import Callable, List, Iterable, Tuple, Dict, Optional, Any
 import re
 
 from aw_core import Event
 from aw_core.cache import LRUCache
+
+from .timed_regex import TimedPattern
 
 
 logger = logging.getLogger(__name__)
@@ -38,7 +40,7 @@ def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
 
 
 class Rule:
-    regex: Optional[Pattern]
+    regex: Optional[TimedPattern]
     select_keys: Optional[List[str]]
     ignore_case: bool
     priority: Optional[int]
@@ -52,10 +54,7 @@ class Rule:
         regex_str = rules.get("regex", None)
         if regex_str:
             try:
-                self.regex = re.compile(
-                    regex_str,
-                    (re.IGNORECASE if self.ignore_case else 0) | re.UNICODE,
-                )
+                self.regex = TimedPattern(regex_str, ignore_case=self.ignore_case)
             except (re.error, TypeError) as e:
                 # An invalid user-supplied pattern — a malformed regex *or* a
                 # non-string value (e.g. {"regex": 123}) — should not crash
