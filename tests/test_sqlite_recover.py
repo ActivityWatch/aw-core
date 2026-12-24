@@ -803,6 +803,29 @@ def test_events_with_invalid_utf8_are_repaired_not_fatal(tmp_path):
     assert rows[7] == '{"app": "\ufffd"}'
 
 
+def test_events_with_durations_the_server_cannot_read_are_dropped(tmp_path):
+    """Damaged bytes in the duration column read back as NaN, inf or 1e300."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=30)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE eventmodel SET duration = 'nan' WHERE id = 3")
+    con.execute("UPDATE eventmodel SET duration = 9e999 WHERE id = 4")
+    con.execute("UPDATE eventmodel SET duration = 1e300 WHERE id = 5")
+    con.execute("UPDATE eventmodel SET duration = -1e300 WHERE id = 6")
+    con.commit()
+    con.close()
+    sqlite_recover._drop_unreadable_events(path)
+    con = sqlite3.connect(path)
+    try:
+        ids = {r[0] for r in con.execute("SELECT id FROM eventmodel")}
+    finally:
+        con.close()
+    assert ids.isdisjoint({3, 4, 5, 6})
+    assert len(ids) == 26
+
+
 def test_dump_is_kept_when_the_row_copy_only_adds_garbage(tmp_path, monkeypatch):
     """Events that are dropped later must not decide which copy is better."""
     from aw_datastore.storages import sqlite_recover

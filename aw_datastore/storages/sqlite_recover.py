@@ -27,7 +27,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import iso8601
 
@@ -350,9 +350,11 @@ def _drop_unreadable_events(path: str) -> None:
 def _is_readable_event(timestamp, duration, datastr) -> bool:
     try:
         iso8601.parse_date(timestamp)
-        float(duration)
+        # The server builds a timedelta from this: NaN, inf and huge doubles
+        # (which damaged REAL bytes often decode to) fail there, not in float().
+        timedelta(seconds=float(duration))
         return isinstance(json.loads(datastr), dict)
-    except (iso8601.ParseError, TypeError, ValueError):
+    except (iso8601.ParseError, TypeError, ValueError, OverflowError):
         return False
 
 
