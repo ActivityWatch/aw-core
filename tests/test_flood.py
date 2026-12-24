@@ -407,3 +407,11 @@ def test_flood_odd_millisecond_gap_leaves_no_overlap():
     )
     assert len(result) == 2
     assert result[0].timestamp + result[0].duration == result[1].timestamp
+
+
+def test_flood_rounds_starts_finer_than_a_millisecond():
+    # Event's constructor rounds, but a transform that skips it may not
+    start = Event(timestamp=now).timestamp
+    events = [Event(timestamp=start, duration=0, data={"app": "a"}) for _ in range(2)]
+    events[1]["timestamp"] = start + timedelta(microseconds=75)
+    assert flood(events) == []

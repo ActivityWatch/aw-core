@@ -53,7 +53,11 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     # Unpack Event properties once into plain [ts, dur, data, id] records so the
     # sort, visibility filter, pairwise pass, and normalization pass avoid
     # millions of Event._hasprop / property getter+setter calls.
-    raw: List[list] = [[e.timestamp, e.duration, e.data, e.id] for e in events]
+    # Transforms that skip the constructor can hand over finer starts than Event
+    # keeps, so round those here.
+    raw: List[list] = [
+        [_floor_ms(e.timestamp), e.duration, e.data, e.id] for e in events
+    ]
     # Sort by (timestamp, duration) so shorter same-timestamp events come first.
     # This matches aw-server-rust's sort_by_timestamp behavior and ensures
     # a well-defined processing order when events share the same timestamp.
