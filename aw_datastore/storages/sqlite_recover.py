@@ -20,7 +20,6 @@ Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
 
 from __future__ import annotations
 
-import bisect
 import logging
 import os
 import shutil
@@ -398,9 +397,11 @@ def _copy_table_rows(src: str, dest_con: sqlite3.Connection, table: str) -> int:
 
 
 _MAX_ROWID = 2**63 - 1
-# Unreadable rowids to step over one at a time before jumping to the next page.
-# Lets the walk resume on the same page when only one row is unreadable.
+# Unreadable rowids to step over one at a time before giving up on a page whose
+# rowids are too far apart to try each one.
 _LINEAR_SKIPS = 256
+# A page holds far fewer rows than this. Pages spanning more rowids are sparse.
+_MAX_PROBES = 4096
 
 
 def _varint(buf: bytes) -> int:
@@ -448,81 +449,87 @@ def _page_start_rowids(path: str) -> list[int]:
 def _copy_rows_around_damage(
     src: str, dest_con: sqlite3.Connection, ident: str, col_list: str, insert_sql: str
 ) -> int:
-    """Copy rows in rowid order, resuming after each unreadable stretch.
+    """Copy the rows of each leaf page on its own, so a bad page costs only its rows.
 
     Uses only the table b-tree: neither an index nor ``max(id)`` has to be
-    readable. Rowids may be sparse.
+    readable. Rowids may be sparse. A damaged page can hold any rowid, so what is
+    read from one page never decides where the next one starts.
     """
-    select = (
-        f"SELECT rowid, {col_list} FROM {ident} NOT INDEXED "
-        "WHERE rowid >= ? ORDER BY rowid"
-    )
+    select = f"SELECT rowid, {col_list} FROM {ident} NOT INDEXED WHERE rowid"
+    only_id = f"SELECT rowid FROM {ident} NOT INDEXED WHERE rowid"
+    con = _open_ro(src)
 
-    def first_row(key: int, *, rowid_only: bool = False):
-        # A fresh connection per probe: one that hit a bad page stays poisoned.
-        con = _open_ro(src)
+    def rows(sql: str, *args: int) -> list:
+        nonlocal con
         try:
-            query = (
-                f"SELECT rowid FROM {ident} NOT INDEXED WHERE rowid >= ? ORDER BY rowid"
-                if rowid_only
-                else select
-            )
-            return con.execute(f"{query} LIMIT 1", (key,)).fetchone()
-        finally:
+            return con.execute(sql, args).fetchall()
+        except sqlite3.Error:
+            # A connection that hit a bad page stays poisoned.
             con.close()
+            con = _open_ro(src)
+            raise
 
-    copied = skips = 0
-    key = -_MAX_ROWID - 1
-    starts: list[int] | None = None
+    def first_row(lo: int, hi: int):
+        """The first readable row of the page from ``lo`` on, or None."""
+        for key in range(lo, min(lo + _LINEAR_SKIPS, hi + 1)):
+            for sql in (select, only_id):
+                try:
+                    found = rows(
+                        f"{sql} BETWEEN ? AND ? ORDER BY rowid LIMIT 1", key, hi
+                    )
+                except sqlite3.Error:
+                    continue
+                if not found:
+                    return None
+                if found[0][0] >= key:
+                    return found[0]
+        return None
+
+    copied = 0
 
     def save(row) -> None:
-        nonlocal copied, key, skips
-        key, skips = row[0] + 1, 0
+        nonlocal copied
         try:
-            dest_con.execute(insert_sql, row[1:])
-            copied += 1
+            copied += dest_con.execute(insert_sql, row[1:]).rowcount
         except sqlite3.Error as exc:
             logger.info("Row %s of %s not saved: %s", row[0], ident, exc)
 
-    while key <= _MAX_ROWID:
-        con = _open_ro(src)
-        try:
-            for row in con.execute(select, (key,)):
-                save(row)
-            break
-        except sqlite3.Error as exc:
-            logger.debug("Reading %s at rowid %s failed: %s", ident, key, exc)
-        finally:
-            con.close()
-        try:
-            # Older Pythons step one row ahead, so the failed scan may have
-            # dropped a good row just before the bad page.
-            row = first_row(key)
-            if row is None:
-                break
-            save(row)
-            continue
-        except sqlite3.Error:
-            pass
-        try:
-            # A damaged overflow payload can leave its rowid readable. Skip
-            # that row, not 256 integer keys that may all precede a sparse id.
-            row = first_row(key, rowid_only=True)
-            if row is None:
-                break
-            key, skips = row[0] + 1, 0
-            continue
-        except sqlite3.Error:
-            skips += 1
-        if skips < _LINEAR_SKIPS:
-            key += 1
-            continue
-        if starts is None:
-            starts = _page_start_rowids(src)
-        i = bisect.bisect_right(starts, key)
-        if i == len(starts):
-            break
-        key = starts[i]
+    starts = [-_MAX_ROWID - 1, *_page_start_rowids(src)]
+    try:
+        for lo, after in zip(starts, [*starts[1:], _MAX_ROWID + 1]):
+            hi = after - 1
+            seen: set[int] = set()
+            try:
+                for row in rows(f"{select} BETWEEN ? AND ? ORDER BY rowid", lo, hi):
+                    if lo <= row[0] <= hi:
+                        save(row)
+                        seen.add(row[0])
+                if len(seen) == after - lo:
+                    continue
+            except sqlite3.Error as exc:
+                logger.debug("Page of %s from rowid %s: %s", ident, lo, exc)
+            if after - lo <= _MAX_PROBES:
+                # A bad cell can end the read above early, without an error.
+                for key in range(lo, after):
+                    if key in seen:
+                        continue
+                    try:
+                        for row in rows(f"{select} = ?", key):
+                            if row[0] == key:
+                                save(row)
+                    except sqlite3.Error:
+                        pass
+                continue
+            key = lo
+            while key <= hi:
+                row = first_row(key, hi)
+                if row is None:
+                    break
+                if len(row) > 1 and row[0] not in seen:
+                    save(row)
+                key = row[0] + 1
+    finally:
+        con.close()
     dest_con.commit()
     return copied
 

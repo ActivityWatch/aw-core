@@ -629,3 +629,55 @@ def test_python_fallback_finds_every_page_between_damaged_ones(tmp_path, monkeyp
     for index_leaf in _pages(path, 10, b"")[2:]:
         _damage(path, index_leaf * _PAGE, bytes(_PAGE))
     assert _recovered_events(path) == 2000 - lost
+
+
+def test_python_fallback_is_not_led_astray_by_a_garbage_rowid(tmp_path, monkeypatch):
+    """A damaged row that claims a huge rowid must not hide the pages after it."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    _checkpoint_and_close(path)
+    leaves = _event_leaves(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    page = data[leaves[5] * _PAGE : (leaves[5] + 1) * _PAGE]
+    rows = int.from_bytes(page[3:5], "big")
+    last = int.from_bytes(page[8 + 2 * (rows - 1) : 10 + 2 * (rows - 1)], "big")
+    # Payload size, a rowid near 2**63, and a record of five NULLs.
+    cell = bytes([6]) + b"\xbf" + b"\xff" * 7 + b"\x7f" + bytes([6, 0, 0, 0, 0, 0])
+    _damage(path, leaves[5] * _PAGE + last, cell)
+    lost = int.from_bytes(data[leaves[6] * _PAGE + 3 : leaves[6] * _PAGE + 5], "big")
+    _damage(path, leaves[6] * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) == 2000 - lost - 1
+
+
+def test_python_fallback_ends_on_a_half_written_page(tmp_path, monkeypatch):
+    """Rows of a half-written page can come back with rowid 0, which is no way back."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    opened = 0
+    open_ro = sqlite_recover._open_ro
+
+    def counting_open_ro(path):
+        nonlocal opened
+        opened += 1
+        assert opened < 5000, "recovery reads the same rows again and again"
+        return open_ro(path)
+
+    monkeypatch.setattr(sqlite_recover, "_open_ro", counting_open_ro)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    _checkpoint_and_close(path)
+    leaves = _event_leaves(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    lost = sum(
+        int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        for leaf in leaves[20:22]
+    )
+    _damage(path, leaves[20] * _PAGE + 100, bytes(_PAGE - 100))
+    _damage(path, leaves[21] * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) == 2000 - lost
