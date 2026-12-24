@@ -20,8 +20,14 @@ Category = List[str]
 # returns stale results; old rule sets just age out of the LRU.
 _compiled_rules_cache = LRUCache(maxsize=16)
 _plan_cache = LRUCache(maxsize=16)
-_category_memo = LRUCache(maxsize=50_000)
-_tag_memo = LRUCache(maxsize=50_000)
+# A year-long view over a high-cardinality history (many distinct window and
+# tab titles) has more distinct event data than a small memo holds. The memo
+# is LRU and each query walks the events in the same order, so an undersized
+# memo evicts every entry before it is used again and never hits. An entry is
+# about 220 bytes at typical title lengths, so a full memo is ~45 MB.
+_MEMO_MAXSIZE = 200_000
+_category_memo = LRUCache(maxsize=_MEMO_MAXSIZE)
+_tag_memo = LRUCache(maxsize=_MEMO_MAXSIZE)
 
 
 def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
