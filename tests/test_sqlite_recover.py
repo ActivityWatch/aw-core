@@ -908,3 +908,40 @@ def test_recovers_a_file_whose_end_is_missing(tmp_path, monkeypatch, left_over):
     os.truncate(path, keep * _PAGE + left_over)
     assert not is_sqlite_healthy(path)
     assert _recovered_events(path) == 2000 - lost
+
+
+def _locked_db(tmp_path):
+    """A healthy database held by another connection with an exclusive lock."""
+    path = str(tmp_path / "locked.db")
+    con = sqlite3.connect(path, isolation_level=None)
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.execute("PRAGMA locking_mode=EXCLUSIVE")
+    con.execute("BEGIN IMMEDIATE")
+    con.execute("UPDATE t SET x = 2")
+    con.execute("COMMIT")
+    return path, con
+
+
+def test_locked_database_is_not_treated_as_corrupt(tmp_path):
+    """#218: a database another process holds locked is not malformed."""
+    path, con = _locked_db(tmp_path)
+    inode = os.stat(path).st_ino
+    try:
+        with pytest.raises(SqliteRecoverError, match="locked"):
+            maybe_recover_malformed_sqlite(path)
+    finally:
+        con.close()
+    assert os.stat(path).st_ino == inode
+    assert _corrupt_sidecars(path) == []
+    assert not os.path.exists(path + ".recovered-tmp")
+    assert is_sqlite_healthy(path)
+
+
+def test_is_sqlite_healthy_raises_when_locked(tmp_path):
+    path, con = _locked_db(tmp_path)
+    try:
+        with pytest.raises(SqliteRecoverError, match="locked"):
+            is_sqlite_healthy(path)
+    finally:
+        con.close()
