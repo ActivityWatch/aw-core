@@ -1,4 +1,5 @@
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import (
     Callable,
@@ -24,6 +25,9 @@ class Datastore:
     ) -> None:
         self.logger = logger.getChild("Datastore")
         self.bucket_instances: Dict[str, Bucket] = dict()
+        # Serializes cache misses against deletes, so a lookup racing a delete
+        # cannot cache a handle for a bucket that is about to disappear.
+        self._bucket_lock = threading.RLock()
 
         self.storage_strategy = storage_strategy(testing=testing, **kwargs)
 
@@ -31,19 +35,23 @@ class Datastore:
         return f"<Datastore object using {self.storage_strategy.__class__.__name__}>"
 
     def __getitem__(self, bucket_id: str) -> "Bucket":
-        # If this bucket doesn't have a initialized object, create it
-        if bucket_id not in self.bucket_instances:
-            # If the bucket exists in the database, create an object representation of it
-            if bucket_id in self.buckets():
-                bucket = Bucket(self, bucket_id)
-                self.bucket_instances[bucket_id] = bucket
-            else:
-                self.logger.error(
-                    f"Cannot create a Bucket object for {bucket_id} because it doesn't exist in the database"
-                )
-                raise KeyError
+        bucket = self.bucket_instances.get(bucket_id)
+        if bucket is not None:
+            return bucket
+        with self._bucket_lock:
+            # If this bucket doesn't have a initialized object, create it
+            if bucket_id not in self.bucket_instances:
+                # If the bucket exists in the database, create an object representation of it
+                if self.has_bucket(bucket_id):
+                    bucket = Bucket(self, bucket_id)
+                    self.bucket_instances[bucket_id] = bucket
+                else:
+                    self.logger.error(
+                        f"Cannot create a Bucket object for {bucket_id} because it doesn't exist in the database"
+                    )
+                    raise KeyError
 
-        return self.bucket_instances[bucket_id]
+            return self.bucket_instances[bucket_id]
 
     def create_bucket(
         self,
@@ -68,11 +76,20 @@ class Datastore:
 
     def delete_bucket(self, bucket_id: str):
         self.logger.info(f"Deleting bucket '{bucket_id}'")
-        if bucket_id in self.bucket_instances:
-            del self.bucket_instances[bucket_id]
-        return self.storage_strategy.delete_bucket(bucket_id)
+        with self._bucket_lock:
+            try:
+                return self.storage_strategy.delete_bucket(bucket_id)
+            finally:
+                # Drop the handle only once storage no longer has the bucket;
+                # the lock keeps a concurrent miss from re-caching it meanwhile.
+                self.bucket_instances.pop(bucket_id, None)
 
-    def buckets(self):
+    def has_bucket(self, bucket_id: str) -> bool:
+        return self.storage_strategy.has_bucket(bucket_id)
+
+    def buckets(self, include_last_updated: bool = False):
+        if include_last_updated:
+            return self.storage_strategy.buckets_with_last_updated()
         return self.storage_strategy.buckets()
 
 
@@ -84,6 +101,9 @@ class Bucket:
 
     def metadata(self) -> dict:
         return self.ds.storage_strategy.get_metadata(self.bucket_id)
+
+    def iter_events(self):
+        return self.ds.storage_strategy.iter_events(self.bucket_id)
 
     def get(
         self,
@@ -98,16 +118,18 @@ class Bucket:
                 microsecond=1000 * int(starttime.microsecond / 1000)
             )
         if endtime:
-            # Rounding up here in order to ensure events aren't missed
-            # second_offset and microseconds modulo required since replace() only takes microseconds up to 999999 (doesn't handle overflow)
-            milliseconds = 1 + int(endtime.microsecond / 1000)
-            second_offset = int(milliseconds / 1000)  # usually 0, rarely 1
-            microseconds = (
-                (1000 * milliseconds) % 1000000
-            )  # will likely just be 1000 * milliseconds, if it overflows it would become zero
-            endtime = endtime.replace(microsecond=microseconds) + timedelta(
-                seconds=second_offset
-            )
+            # Rounding up here in order to ensure events aren't missed, but only
+            # when there are sub-millisecond digits: an endtime that is already a
+            # whole millisecond must stay as-is, or events get clipped 1 ms past
+            # the end of the requested period (aw-core#162).
+            sub_ms = endtime.microsecond % 1000
+            if sub_ms:
+                # Round in UTC: wall-clock arithmetic on an aware datetime
+                # drops `fold` and can shift an ambiguous DST time by an hour.
+                if endtime.tzinfo is not None:
+                    endtime = endtime.astimezone(timezone.utc)
+                # timedelta addition handles the overflow into the next second
+                endtime += timedelta(microseconds=1000 - sub_ms)
 
         return self.ds.storage_strategy.get_events(
             self.bucket_id, limit, starttime, endtime

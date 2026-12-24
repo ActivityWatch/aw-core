@@ -22,7 +22,7 @@ from aw_query.query2 import (
     _split_query_statements,
 )
 
-from .utils import param_datastore_objects
+from .utils import TempTestBucket, param_datastore_objects
 
 
 class MockDatastore(MemoryStorage):
@@ -77,6 +77,71 @@ def test_query2_test_token_parsing():
         _parse_token("#", ns)
 
 
+@pytest.mark.parametrize("value", [-100, -1, 0, 1, 100])
+def test_query2_signed_integer_literals(value):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    result = query(
+        "test",
+        f'RETURN = [{value}, {{"priority": {value}}}];',
+        start,
+        start + timedelta(hours=1),
+        mock_ds,
+    )
+    assert result == [value, {"priority": value}]
+
+
+@pytest.mark.parametrize(
+    "literal, message",
+    [
+        ("[1, 23", "Unclosed list"),
+        ("[1, [2, 3]", "Unclosed list"),
+        ('{"a": 12', "Unclosed dict"),
+        ('{"a": {"b": 1}', "Unclosed dict"),
+    ],
+)
+def test_query2_rejects_unclosed_collections(literal, message):
+    # An unclosed list/dict used to parse with its last character dropped,
+    # silently returning e.g. [1, 2] for "[1, 23".
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException, match=message):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
+@pytest.mark.parametrize("literal", ["-", "--1", "-x", "- 1"])
+def test_query2_rejects_invalid_negative_integer_literals(literal):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
+def test_query2_categorize_negative_priority():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    datastore = param_datastore_objects()[0]
+    with TempTestBucket(datastore) as bucket:
+        bucket.insert(
+            Event(
+                data={"label": "test"}, timestamp=start, duration=timedelta(seconds=1)
+            )
+        )
+        # Negative priorities still match, but lose to an unprioritized rule.
+        for include_default, expected in [(False, ["Fallback"]), (True, ["Default"])]:
+            default_rule = (
+                ', [["Default"], {"regex": "test"}]' if include_default else ""
+            )
+            result = query(
+                "test",
+                f'events = query_bucket("{bucket.bucket_id}"); '
+                "RETURN = categorize(events, "
+                '[[["Fallback"], {"regex": "test", "priority": -100}]'
+                f"{default_rule}]);",
+                start,
+                start + timedelta(hours=1),
+                datastore,
+            )
+            assert len(result) == 1
+            assert result[0].data["$category"] == expected
+
+
 def test_dict():
     ds = mock_ds
     ns: Dict[str, Any] = {}
@@ -115,6 +180,38 @@ def test_dict():
         d = QDict.parse(d_str, ns)
 
 
+@pytest.mark.parametrize(
+    "literal",
+    ['{"a"}', '{"a"   }', '{"a"\t\n}', '{"a": 1, "b"}', '{"outer": {"a"}}'],
+)
+def test_dict_truncated_key(literal):
+    with pytest.raises(QueryParseException, match="Key in dict is not followed by a :"):
+        QDict.parse(literal, {})
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException, match="Key in dict is not followed by a :"):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
+@pytest.mark.parametrize("literal", ['{"a":}', '{"a":   }', '{"a" 1}'])
+def test_dict_missing_colon_or_value(literal):
+    with pytest.raises(QueryParseException):
+        QDict.parse(literal, {})
+
+
+@pytest.mark.parametrize(
+    "literal, expected",
+    [
+        ("{}", {}),
+        ('{"a": 1}', {"a": 1}),
+        ('{"a": 1, "b": 2}', {"a": 1, "b": 2}),
+        ('{"outer": {"a": 1}, "empty": {}}', {"outer": {"a": 1}, "empty": {}}),
+    ],
+)
+def test_dict_valid_controls(literal, expected):
+    assert QDict.parse(literal, {}).interpret(mock_ds, {}) == expected
+
+
 def test_list():
     ds = mock_ds
     ns: Dict[str, Any] = {}
@@ -147,6 +244,57 @@ def test_list():
     with pytest.raises(QueryParseException):
         l_str = "[,2]"
         ls = QList.parse(l_str, ns)
+
+
+@pytest.mark.parametrize("whitespace", ["", " ", "\t", "\n", " \t\r\n "])
+@pytest.mark.parametrize(
+    "token_type, brackets, expected", [(QList, "[]", []), (QDict, "{}", {})]
+)
+def test_empty_collection_whitespace(whitespace, token_type, brackets, expected):
+    literal = brackets[0] + whitespace + brackets[1]
+    assert token_type.parse(literal, {}).interpret(mock_ds, {}) == expected
+
+
+@pytest.mark.parametrize(
+    "literal, expected",
+    [
+        ("[]", []),
+        ("{}", {}),
+        ("[ \t\n ]", []),
+        ("{ \t\n }", {}),
+        ('[ [ ], { }, {"items": [\n]} ]', [[], {}, {"items": []}]),
+        (
+            '{ "list": [ ], "dict": {\n}, "nested": [{ }] }',
+            {"list": [], "dict": {}, "nested": [{}]},
+        ),
+        ('[ 1, { "items": [ 2, 3 ] }, " " ]', [1, {"items": [2, 3]}, " "]),
+    ],
+)
+def test_query2_collection_whitespace(literal, expected):
+    starttime = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    result = query(
+        "collections", "RETURN = " + literal + ";", starttime, starttime, mock_ds
+    )
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "[1, ]",
+        "[ [ ], ]",
+        '{"a":1, }',
+        '{"a":{ }, }',
+        "[ , ]",
+        "[ , 1 ]",
+        "{ : }",
+        '{"a": }',
+    ],
+)
+def test_query2_collection_whitespace_rejects_missing_items(literal):
+    starttime = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException):
+        query("collections", "RETURN = " + literal + ";", starttime, starttime, mock_ds)
 
 
 def test_query2_bogus_query():
@@ -323,6 +471,299 @@ def test_query2_function_invalid_argument_count():
         query(qname, example_query, starttime, endtime, ds)
 
 
+def test_query2_merge_subwatcher_fields_invalid_conflict():
+    ds = mock_ds
+    qname = "asd"
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    example_query = """
+        base = [];
+        sub = [];
+        RETURN = merge_subwatcher_fields(base, sub, ["project"], "invalid");
+    """
+
+    with pytest.raises(QueryFunctionException, match="conflict must be"):
+        query(qname, example_query, starttime, endtime, ds)
+
+
+def test_query2_categorize_invalid_priority():
+    ds = mock_ds
+    qname = "asd"
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    example_query = """
+        events = [];
+        RETURN = categorize(events, [[["test"], {"regex": "test", "priority": "high"}]]);
+    """
+    with pytest.raises(QueryFunctionException, match="integer"):
+        query(qname, example_query, starttime, endtime, ds)
+
+
+def test_query2_tag_requires_string_names():
+    """Category-style list names are rejected, like in aw-server-rust (#1466)"""
+    ds = mock_ds
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    example_query = """
+        events = [];
+        RETURN = tag(events, [[["Work"], {"type": "regex", "regex": "Code"}]]);
+    """
+    with pytest.raises(QueryFunctionException, match="string"):
+        query("asd", example_query, starttime, endtime, ds)
+    ok_query = """
+        events = [];
+        RETURN = tag(events, [["Work", {"type": "regex", "regex": "Code"}]]);
+    """
+    assert query("asd", ok_query, starttime, endtime, ds) == []
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_categorize_invalid_regex_does_not_crash(datastore):
+    # The reported failure (#1340) is at the query entrypoint: a malformed
+    # user-supplied regex must not make categorize() raise. A non-string regex
+    # ({"regex": 123}) must be handled too. See aw-core#176.
+    bid = "test_bucket_invalid_regex"
+    qname = "test"
+    starttime = iso8601.parse_date("1970")
+    endtime = starttime + timedelta(hours=1)
+    example_query = rf"""
+    events = query_bucket("{bid}");
+    events = sort_by_timestamp(events);
+    events = categorize(events, [
+                [["Bad"], {{"regex": "*invalid("}}],
+                [["Bad2"], {{"regex": 123}}],
+                [["Test"], {{"regex": "^just"}}]
+            ]);
+    RETURN = events;
+    """
+    try:
+        bucket = datastore.create_bucket(
+            bucket_id=bid, type="test", client="test", hostname="test", name="asd"
+        )
+        events = [
+            Event(
+                data={"label": "just a test"},
+                timestamp=starttime,
+                duration=timedelta(seconds=1),
+            ),
+            Event(
+                data={"label": "unrelated"},
+                timestamp=starttime + timedelta(seconds=1),
+                duration=timedelta(seconds=1),
+            ),
+        ]
+        bucket.insert(events)
+        result = query(qname, example_query, starttime, endtime, datastore)
+        assert len(result) == 2
+        assert result[0].data["$category"] == ["Test"]
+        assert result[1].data["$category"] == ["Uncategorized"]
+    finally:
+        datastore.delete_bucket(bid)
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_tag_invalid_regex_does_not_crash(datastore):
+    bid = "test_bucket_invalid_regex_tag"
+    qname = "test"
+    starttime = iso8601.parse_date("1970")
+    endtime = starttime + timedelta(hours=1)
+    example_query = rf"""
+    events = query_bucket("{bid}");
+    events = sort_by_timestamp(events);
+    events = tag(events, [
+                ["Bad", {{"regex": "*invalid("}}],
+                ["Good", {{"regex": "just"}}]
+            ]);
+    RETURN = events;
+    """
+    try:
+        bucket = datastore.create_bucket(
+            bucket_id=bid, type="test", client="test", hostname="test", name="asd"
+        )
+        events = [
+            Event(
+                data={"label": "just a test"},
+                timestamp=starttime,
+                duration=timedelta(seconds=1),
+            ),
+            Event(
+                data={"label": "unrelated"},
+                timestamp=starttime + timedelta(seconds=1),
+                duration=timedelta(seconds=1),
+            ),
+        ]
+        bucket.insert(events)
+        result = query(qname, example_query, starttime, endtime, datastore)
+        assert len(result) == 2
+        assert result[0].data["$tags"] == ["Good"]
+        assert result[1].data["$tags"] == []
+    finally:
+        datastore.delete_bucket(bid)
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_transforms_dont_modify_other_variables(datastore):
+    """Query variables have value semantics, like in aw-server-rust"""
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    with TempTestBucket(datastore) as bucket:
+        bucket.insert(
+            Event(
+                data={"app": "Slack", "url": "https://x.org/a"},
+                timestamp=starttime,
+                duration=timedelta(seconds=10),
+            )
+        )
+        bid = bucket.bucket_id
+        rule = '{"type": "regex", "regex": "Slack"}'
+        for transform in [
+            f'categorize(events, [[["Comms"], {rule}]])',
+            f'tag(events, [["Comms", {rule}]])',
+            "split_url_events(events)",
+        ]:
+            q = f"""
+                events = query_bucket("{bid}");
+                other = events;
+                events = {transform};
+                RETURN = other;
+            """
+            result = query("test", q, starttime, endtime, datastore)
+            assert result[0]["data"] == {"app": "Slack", "url": "https://x.org/a"}
+
+        # aw-client's always_active_pattern: period_union must not clear the
+        # data of the window events it was given
+        q = f"""
+            events = query_bucket("{bid}");
+            slack = filter_keyvals_regex(events, "app", "Slack");
+            not_afk = period_union([], slack);
+            RETURN = filter_period_intersect(events, not_afk);
+        """
+        result = query("test", q, starttime, endtime, datastore)
+        assert result[0]["data"]["app"] == "Slack"
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        'RETURN = tag([], [["Work", "not a rule"]]);',
+        'RETURN = tag([], [["Work", 5]]);',
+        'RETURN = tag([], [["Work"]]);',
+        'RETURN = categorize([], [[["Work"], "not a rule"]]);',
+    ],
+)
+def test_query2_malformed_rules_are_query_errors(q):
+    """A malformed rule is a query error (like aw-server-rust), not a crash"""
+    with pytest.raises(QueryFunctionException):
+        query(
+            "asd",
+            q,
+            iso8601.parse_date("1970-01-01"),
+            iso8601.parse_date("1970-01-02"),
+            mock_ds,
+        )
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+@pytest.mark.parametrize(
+    "offsets,expected_sizes", [((0, 13, 26), [3]), ((0, 3600, 7200), [1, 1, 1])]
+)
+def test_query2_chunk_events_by_key_bucket_gaps(datastore, offsets, expected_sizes):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with TempTestBucket(datastore) as bucket:
+        for offset in offsets:
+            bucket.insert(
+                Event(
+                    timestamp=start + timedelta(seconds=offset),
+                    duration=10,
+                    data={"app": "A"},
+                )
+            )
+        # Exercise the real newest-first datastore -> query wrapper path.
+        raw = query(
+            "test",
+            f'RETURN = query_bucket("{bucket.bucket_id}");',
+            start,
+            start + timedelta(hours=3),
+            datastore,
+        )
+        assert [e.timestamp for e in raw] == [
+            start + timedelta(seconds=s) for s in reversed(offsets)
+        ]
+        result = query(
+            "test",
+            f'RETURN = chunk_events_by_key(query_bucket("{bucket.bucket_id}"), "app");',
+            start,
+            start + timedelta(hours=3),
+            datastore,
+        )
+        assert [len(e.data["subevents"]) for e in result] == expected_sizes
+        assert [e.duration for e in result] == [
+            timedelta(seconds=10 * size) for size in expected_sizes
+        ]
+        assert result[0].timestamp == start
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_chunk_events_by_key_skips_missing_keys(datastore):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with TempTestBucket(datastore) as bucket:
+        events = [
+            Event(timestamp=start, duration=10, data={}),
+            Event(
+                timestamp=start + timedelta(seconds=10), duration=10, data={"app": "A"}
+            ),
+            Event(timestamp=start + timedelta(seconds=20), duration=1, data={}),
+            Event(
+                timestamp=start + timedelta(seconds=23), duration=10, data={"app": "A"}
+            ),
+        ]
+        for event in events:
+            bucket.insert(event)
+        raw = query(
+            "test",
+            f'RETURN = query_bucket("{bucket.bucket_id}");',
+            start,
+            start + timedelta(hours=1),
+            datastore,
+        )
+        assert [event.timestamp for event in raw] == [
+            event.timestamp for event in reversed(events)
+        ]
+        chunks = query(
+            "test",
+            f'RETURN = chunk_events_by_key(query_bucket("{bucket.bucket_id}"), "app");',
+            start,
+            start + timedelta(hours=1),
+            datastore,
+        )
+        assert len(chunks) == 1
+        assert chunks[0].timestamp == events[1].timestamp
+        assert chunks[0].duration == timedelta(seconds=20)
+        assert [event.timestamp for event in chunks[0].data["subevents"]] == [
+            events[1].timestamp,
+            events[3].timestamp,
+        ]
+
+
+def test_query2_chunk_deprecation_logged_once(caplog):
+    """The deprecation warning is logged once per process, not on every query"""
+    import aw_query.functions as functions
+
+    functions._chunk_deprecation_logged = False
+    q = 'RETURN = chunk_events_by_key([], "app");'
+    start, end = iso8601.parse_date("1970-01-01"), iso8601.parse_date("1970-01-02")
+    with caplog.at_level("WARNING", logger="aw_query.functions"):
+        for _ in range(3):
+            query("asd", q, start, end, mock_ds)
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if "chunk_events_by_key" in r.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "no drop-in replacement" in messages[0]
+
+
 @pytest.mark.parametrize("datastore", param_datastore_objects())
 def test_query2_function_in_function(datastore):
     qname = "asd"
@@ -344,6 +785,70 @@ def test_query2_function_in_function(datastore):
         assert 1 == len(result)
     finally:
         datastore.delete_bucket(bid)
+
+
+def test_query2_function_args_after_nested_call():
+    """Arguments after a nested call must not be dropped or mis-split (aw-core#164)"""
+    ns: Dict[str, Any] = {}
+
+    def parse_args(q: str):
+        (t, token), rest = _parse_token(q, ns)
+        assert t == QFunction
+        assert rest == ""
+        return QFunction.parse(token, ns).args
+
+    args = parse_args('filter_keyvals(query_bucket("a"), "app", ["Code"])')
+    assert [type(a) for a in args] == [QFunction, QString, QList]
+    assert args[0].args[0].value == "a"
+    assert args[1].value == "app"
+    assert [v.value for v in args[2].value] == ["Code"]
+
+    args = parse_args('merge_events_by_keys(query_bucket("a"), ["app", "title"])')
+    assert [type(a) for a in args] == [QFunction, QList]
+    assert [v.value for v in args[1].value] == ["app", "title"]
+
+    # Same bug for lists and dicts followed by more than one argument
+    args = parse_args('f([1], "x", "y")')
+    assert [type(a) for a in args] == [QList, QString, QString]
+    args = parse_args('f({"a": g("b")}, "x", "y")')
+    assert [type(a) for a in args] == [QDict, QString, QString]
+    args = parse_args("f(g(h(1)) , 2,3)")
+    assert [type(a) for a in args] == [QFunction, QInteger, QInteger]
+
+    # A missing separator is a syntax error, not silently dropped
+    with pytest.raises(QueryParseException):
+        parse_args('f(g("a") "x")')
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_nested_call_with_more_args(datastore):
+    """The exact repro from aw-core#164"""
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    with TempTestBucket(datastore) as bucket:
+        bucket.insert(
+            Event(
+                data={"app": "Code", "title": "t"},
+                timestamp=starttime,
+                duration=timedelta(seconds=1),
+            )
+        )
+        bucket.insert(
+            Event(
+                data={"app": "Other", "title": "t"},
+                timestamp=starttime + timedelta(seconds=1),
+                duration=timedelta(seconds=1),
+            )
+        )
+        bid = bucket.bucket_id
+
+        q = f'RETURN = filter_keyvals(query_bucket("{bid}"), "app", ["Code"]);'
+        result = query("test", q, starttime, endtime, datastore)
+        assert [e["data"]["app"] for e in result] == ["Code"]
+
+        q = f'RETURN = merge_events_by_keys(query_bucket("{bid}"), ["app", "title"]);'
+        result = query("test", q, starttime, endtime, datastore)
+        assert sorted(e["data"]["app"] for e in result) == ["Code", "Other"]
 
 
 @pytest.mark.parametrize("datastore", param_datastore_objects())
@@ -595,5 +1100,93 @@ def test_query2_query_categorize(datastore):
         assert result["events_by_cat"][0].data["$category"] == ["test"]
         assert result["events_by_cat"][1].data["$category"] == ["test", "subtest"]
         assert result["events_by_cat"][1].duration == timedelta(seconds=2)
+    finally:
+        datastore.delete_bucket(bid)
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_query_categorize_priority(datastore):
+    bid = "test_bucket_priority"
+    qname = "test"
+    starttime = iso8601.parse_date("1970")
+    endtime = starttime + timedelta(hours=1)
+
+    example_query = rf"""
+    events = query_bucket("{bid}");
+    events = categorize(events, [
+                [["A"], {{"regex": "test", "priority": 25}}],
+                [["B", "B1"], {{"regex": "test"}}]
+            ]);
+    RETURN = events;
+    """
+    try:
+        bucket = datastore.create_bucket(
+            bucket_id=bid, type="test", client="test", hostname="test", name="asd"
+        )
+        bucket.insert(
+            Event(
+                data={"label": "test"},
+                timestamp=starttime,
+                duration=timedelta(seconds=1),
+            )
+        )
+        result = query(qname, example_query, starttime, endtime, datastore)
+        assert len(result) == 1
+        assert result[0].data["$category"] == ["A"]
+    finally:
+        datastore.delete_bucket(bid)
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_flood_with_pulsetime(datastore):
+    """Test that flood() accepts an optional pulsetime argument (fixes WorkReport query bug)."""
+    bid = "test_flood_bucket"
+    qname = "test_flood"
+    starttime = iso8601.parse_date("1970")
+    endtime = starttime + timedelta(hours=1)
+
+    try:
+        bucket = datastore.create_bucket(
+            bucket_id=bid,
+            type="test",
+            client="test",
+            hostname="test",
+            name="flood_test",
+        )
+        # Two events with a 60-second gap — flood with pulsetime=300 should merge them
+        bucket.insert(
+            Event(
+                data={"app": "Firefox"},
+                timestamp=starttime,
+                duration=timedelta(seconds=10),
+            )
+        )
+        bucket.insert(
+            Event(
+                data={"app": "Firefox"},
+                timestamp=starttime + timedelta(seconds=70),
+                duration=timedelta(seconds=10),
+            )
+        )
+
+        # flood with default pulsetime (5s) — gap is 60s, events should NOT merge
+        result_default = query(
+            qname,
+            f'events = query_bucket("{bid}"); events = flood(events); RETURN = events;',
+            starttime,
+            endtime,
+            datastore,
+        )
+        assert len(result_default) == 2
+
+        # flood with pulsetime=300 — gap is 60s < 300s, events SHOULD merge
+        result_pulsetime = query(
+            qname,
+            f'events = query_bucket("{bid}"); events = flood(events, 300); RETURN = events;',
+            starttime,
+            endtime,
+            datastore,
+        )
+        assert len(result_pulsetime) == 1
     finally:
         datastore.delete_bucket(bid)

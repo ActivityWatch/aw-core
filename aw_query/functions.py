@@ -1,3 +1,6 @@
+import logging
+import re
+import warnings
 from datetime import timedelta
 from functools import wraps
 from inspect import signature
@@ -12,10 +15,11 @@ from typing import (
 import iso8601
 from aw_core.models import Event
 from aw_datastore import Datastore
+from aw_transform.chunk_events_by_key import CHUNK_DEPRECATION
 from aw_transform import (
-    Rule,
     categorize,
     chunk_events_by_key,
+    compile_rules,
     concat,
     filter_keyvals,
     filter_keyvals_regex,
@@ -23,6 +27,7 @@ from aw_transform import (
     flood,
     limit_events,
     merge_events_by_keys,
+    merge_subwatcher_fields,
     period_union,
     simplify_string,
     sort_by_duration,
@@ -34,6 +39,11 @@ from aw_transform import (
 )
 
 from .exceptions import QueryFunctionException
+
+logger = logging.getLogger(__name__)
+
+# Logged once per process: queries run repeatedly (e.g. on every dashboard refresh)
+_chunk_deprecation_logged = False
 
 
 def _verify_bucket_exists(datastore, bucketname):
@@ -61,6 +71,20 @@ TQueryFunction = Callable[..., Any]
     Declarations
 """
 functions: Dict[str, TQueryFunction] = {}
+
+
+def _copy_events(events: List[Event]) -> List[Event]:
+    """Copies of events for transforms that set keys in ``data`` in place.
+
+    Query variables share event objects (``b = a;``, or a filter returning the
+    same objects), so modifying them in place would change other variables
+    too. aw-server-rust has value semantics. Only ``data`` is copied, one level
+    deep, which is all these transforms modify.
+    """
+    return [
+        Event(id=e.id, timestamp=e.timestamp, duration=e.duration, data=dict(e.data))
+        for e in events
+    ]
 
 
 def q2_function(transform_func=None):
@@ -102,6 +126,7 @@ def q2_typecheck(f):
 
     @wraps(f)
     def g(*args, **kwargs):
+        sig.bind(*args, **kwargs)
         # FIXME: If the first argument passed to a query2 function is a straight [] then the second argument disappears from the argument list for unknown reasons, which breaks things
         for i, p in enumerate(sig.parameters):
             param = sig.parameters[p]
@@ -195,7 +220,10 @@ def q2_exclude_keyvals(events: list, key: str, vals: list) -> List[Event]:
 @q2_function(filter_keyvals_regex)
 @q2_typecheck
 def q2_filter_keyvals_regex(events: list, key: str, regex: str) -> List[Event]:
-    return filter_keyvals_regex(events, key, regex)
+    try:
+        return filter_keyvals_regex(events, key, regex)
+    except re.error as exc:
+        raise QueryFunctionException(f"Invalid regex: {exc}") from None
 
 
 @q2_function(filter_period_intersect)
@@ -227,10 +255,28 @@ def q2_merge_events_by_keys(events: list, keys: list) -> List[Event]:
     return merge_events_by_keys(events, keys)
 
 
+@q2_function(merge_subwatcher_fields)
+@q2_typecheck
+def q2_merge_subwatcher_fields(
+    base_events: list, subwatcher_events: list, keys: list, conflict: str = "base_wins"
+) -> List[Event]:
+    try:
+        return merge_subwatcher_fields(base_events, subwatcher_events, keys, conflict)
+    except ValueError as exc:
+        raise QueryFunctionException(str(exc)) from None
+
+
 @q2_function(chunk_events_by_key)
 @q2_typecheck
 def q2_chunk_events_by_key(events: list, key: str) -> List[Event]:
-    return chunk_events_by_key(events, key)
+    global _chunk_deprecation_logged
+    if not _chunk_deprecation_logged:
+        _chunk_deprecation_logged = True
+        logger.warning(CHUNK_DEPRECATION)
+    with warnings.catch_warnings():
+        # Logged once above; don't also emit the transform's DeprecationWarning
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return chunk_events_by_key(events, key)
 
 
 """
@@ -280,8 +326,8 @@ def q2_union_no_overlap(events1: list, events2: list) -> List[Event]:
 
 @q2_function(flood)
 @q2_typecheck
-def q2_flood(events: list) -> List[Event]:
-    return flood(events)
+def q2_flood(events: list, pulsetime: float = 5) -> List[Event]:
+    return flood(events, pulsetime)
 
 
 """
@@ -292,7 +338,7 @@ def q2_flood(events: list) -> List[Event]:
 @q2_function(split_url_events)
 @q2_typecheck
 def q2_split_url_events(events: list) -> List[Event]:
-    return split_url_events(events)
+    return split_url_events(_copy_events(events))
 
 
 @q2_function(simplify_string)
@@ -318,15 +364,43 @@ def q2_nop():
 """
 
 
+def _compile_rules(function: str, classes: list) -> tuple:
+    """Check that classes is [[name, rule_dict], ...] and compile it (cached,
+    see :func:`aw_transform.compile_rules`). Malformed entries raise a
+    QueryFunctionException (like aw-server-rust's query error) instead of a
+    crash. Returns ``(rules_key, compiled)``."""
+    for entry in classes:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise QueryFunctionException(
+                f"{function} expects a list of [name, rule] pairs, got {entry!r}"
+            )
+        rule_dict = entry[1]
+        if not isinstance(rule_dict, dict):
+            raise QueryFunctionException(
+                f"{function} rule must be a dict, got {type(rule_dict).__name__}: {rule_dict!r}"
+            )
+    try:
+        return compile_rules(classes)
+    except ValueError as exc:
+        raise QueryFunctionException(str(exc)) from None
+
+
 @q2_function(categorize)
 @q2_typecheck
 def q2_categorize(events: list, classes: list):
-    classes = [(_cls, Rule(rule_dict)) for _cls, rule_dict in classes]
-    return categorize(events, classes)
+    rules_key, compiled = _compile_rules("categorize", classes)
+    return categorize(_copy_events(events), compiled, rules_key=rules_key)
 
 
 @q2_function(tag)
 @q2_typecheck
 def q2_tag(events: list, classes: list):
-    classes = [(_cls, Rule(rule_dict)) for _cls, rule_dict in classes]
-    return tag(events, classes)
+    # Tag names are strings, like in aw-server-rust. Category-style list names
+    # belong to categorize (ActivityWatch/activitywatch#1466).
+    rules_key, compiled = _compile_rules("tag", classes)
+    for name, _ in compiled:
+        if not isinstance(name, str):
+            raise QueryFunctionException(
+                f"tag name must be a string, got {type(name).__name__}: {name!r}"
+            )
+    return tag(_copy_events(events), compiled, rules_key=rules_key)

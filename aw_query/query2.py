@@ -13,6 +13,8 @@ from typing import (
 
 from aw_datastore import Datastore
 
+from aw_core.cache import LRUCache
+
 from .exceptions import QueryInterpretException, QueryParseException
 from .functions import functions
 
@@ -48,13 +50,13 @@ class QInteger(QToken):
 
     @staticmethod
     def check(string: str):
-        token = ""
-        for char in string:
-            if char.isdigit():
-                token += char
-            else:
-                break
-        return token, string[len(token) :]
+        start = 1 if string.startswith("-") else 0
+        end = start
+        while end < len(string) and string[end].isdigit():
+            end += 1
+        if end == start:
+            return "", string
+        return string[:end], string[end:]
 
 
 class QVariable(QToken):
@@ -63,19 +65,17 @@ class QVariable(QToken):
         self.value = value
 
     def interpret(self, datastore: Datastore, namespace: dict):
+        # Resolved at interpret time, not parse time, so parsed statements
+        # can be cached and reused across queries (see _parse_cached).
         if self.name not in namespace:
             raise QueryInterpretException(
                 f"Tried to reference variable '{self.name}' which is not defined"
             )
-        namespace[self.name] = self.value
-        return self.value
+        return namespace[self.name]
 
     @staticmethod
     def parse(string: str, namespace: dict) -> QToken:
-        val = None
-        if string in namespace:
-            val = namespace[string]
-        return QVariable(string, val)
+        return QVariable(string, None)
 
     @staticmethod
     def check(string: str):
@@ -161,11 +161,15 @@ class QFunction(QToken):
         # Parse arguments
         args = []
         args_str = string[arg_start + 1 : arg_end]
-        while args_str:
+        while args_str.strip():
             (arg_t, arg), args_str = _parse_token(args_str, namespace)
-            comma = args_str.find(",")
-            if comma != -1:
-                args_str = args_str[comma + 1 :]
+            args_str = args_str.strip()
+            if args_str:
+                if args_str[0] != ",":
+                    raise QueryParseException(
+                        f"Expected , between arguments to {name}, got: {args_str}"
+                    )
+                args_str = args_str[1:]
             args.append(arg_t.parse(arg, namespace))
         return QFunction(name, args)
 
@@ -210,7 +214,7 @@ class QFunction(QToken):
             prev_char = char
         if to_consume != 0:
             return None, string
-        return string[:i], string[i + 1 :]
+        return string[:i], string[i:]
 
 
 class QDict(QToken):
@@ -225,7 +229,7 @@ class QDict(QToken):
 
     @staticmethod
     def parse(string: str, namespace: dict) -> QToken:
-        entries_str = string[1:-1]
+        entries_str = string[1:-1].strip()
         d: Dict[str, QToken] = {}
         while len(entries_str) > 0:
             entries_str = entries_str.strip()
@@ -238,7 +242,7 @@ class QDict(QToken):
             key = QString.parse(key_str, {}).value
             entries_str = entries_str.strip()
             # Remove :
-            if entries_str[0] != ":":
+            if not entries_str.startswith(":"):
                 raise QueryParseException("Key in dict is not followed by a :")
             entries_str = entries_str[1:]
             # parse val
@@ -275,7 +279,9 @@ class QDict(QToken):
             if to_consume == 0:
                 break
             prev_char = char
-        return string[:i], string[i + 1 :]
+        if to_consume != 0:
+            raise QueryParseException(f"Unclosed dict: {string}")
+        return string[:i], string[i:]
 
 
 class QList(QToken):
@@ -290,7 +296,7 @@ class QList(QToken):
 
     @staticmethod
     def parse(string: str, namespace: dict) -> QToken:
-        entries_str = string[1:-1]
+        entries_str = string[1:-1].strip()
         ls: List[QToken] = []
         while len(entries_str) > 0:
             entries_str = entries_str.strip()
@@ -330,7 +336,9 @@ class QList(QToken):
             if to_consume == 0:
                 break
             prev_char = char
-        return string[:i], string[i + 1 :]
+        if to_consume != 0:
+            raise QueryParseException(f"Unclosed list: {string}")
+        return string[:i], string[i:]
 
 
 qtypes: Sequence[Type[QToken]] = [QString, QInteger, QFunction, QDict, QList, QVariable]
@@ -393,6 +401,33 @@ def interpret(var, val, namespace, datastore):
     # logger.debug("Set {} to {}".format(var.name, namespace[var.name]))
 
 
+# Parsing is pure (it doesn't depend on the namespace), and clients like
+# aw-webui send the same statements for every day of a long range, often with
+# large inline literals such as category rules. Parsed trees are immutable at
+# interpret time (QList/QDict build fresh containers), so they can be shared.
+# Bounded by entry count and by total statement length (the parsed tree is
+# proportional to it), so many distinct large queries can't pin much memory.
+_split_cache = LRUCache(maxsize=64, max_weight=2_000_000)
+_parse_cache = LRUCache(maxsize=512, max_weight=2_000_000)
+
+
+def _split_cached(query: str) -> List[str]:
+    stmts = _split_cache.get(query)
+    if stmts is None:
+        stmts = _split_query_statements(query)
+        _split_cache.put(query, stmts, weight=len(query))
+    return stmts
+
+
+def _parse_cached(statement: str):
+    parsed = _parse_cache.get(statement)
+    if parsed is None:
+        logger.debug("Parsing: " + statement)
+        parsed = parse(statement, {})
+        _parse_cache.put(statement, parsed, weight=len(statement))
+    return parsed
+
+
 def get_return(namespace):
     if "RETURN" not in namespace:
         raise QueryParseException(
@@ -436,12 +471,11 @@ def query(
     namespace["STARTTIME"] = starttime.isoformat()
     namespace["ENDTIME"] = endtime.isoformat()
 
-    query_stmts = _split_query_statements(query)
+    query_stmts = _split_cached(query)
     for statement in query_stmts:
         statement = statement.strip()
         if statement:
-            logger.debug("Parsing: " + statement)
-            var, val = parse(statement, namespace)
+            var, val = _parse_cached(statement)
             interpret(var, val, namespace, datastore)
 
     result = get_return(namespace)

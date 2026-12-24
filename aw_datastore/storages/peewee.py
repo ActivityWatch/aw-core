@@ -10,9 +10,10 @@ from typing import (
 )
 
 import iso8601
-from aw_core.dirs import get_data_dir
+from aw_core.dirs import get_data_dir, legacy_testing_suffix
 from aw_core.models import Event
 from playhouse.migrate import SqliteMigrator, migrate
+
 try:
     from playhouse.sqlite_ext import SqliteExtDatabase
 except ImportError:
@@ -31,6 +32,7 @@ from peewee import (
 )
 
 from .abstract import AbstractStorage
+from .sqlite_recover import maybe_recover_malformed_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,29 @@ def auto_migrate(path: str) -> None:
         datastr_field = CharField(default="{}")
         with db.atomic():
             migrate(migrator.add_column("bucketmodel", "datastr", datastr_field))
+
+    # Replace the single-column event indexes with a composite index.
+    # Every event query filters on bucket_id and orders by timestamp (or
+    # narrows to a timestamp range), so the composite index serves the seek,
+    # the range and the ORDER BY in one pass. With only single-column indexes
+    # SQLite reads all of a bucket's rows and sorts them in a temp B-tree,
+    # even for the LIMIT 1 last-event query issued on every heartbeat merge.
+    # Dropping the old indexes also makes inserts cheaper.
+    indexes = {row[1] for row in db.execute_sql("PRAGMA index_list(eventmodel)")}
+    if "eventmodel_bucket_id_timestamp" not in indexes:
+        logger.info(
+            "Migrating event indexes, this can take a few minutes on large databases..."
+        )
+        # Drops run before the create so the pages they free are reused to
+        # build the new index within the same transaction; creating first
+        # would permanently grow the database file by the new index's size.
+        with db.atomic():
+            db.execute_sql("DROP INDEX IF EXISTS eventmodel_bucket_id")
+            db.execute_sql("DROP INDEX IF EXISTS eventmodel_timestamp")
+            db.execute_sql(
+                "CREATE INDEX eventmodel_bucket_id_timestamp"
+                " ON eventmodel (bucket_id, timestamp)"
+            )
 
     db.close()
 
@@ -96,11 +121,12 @@ class BucketModel(BaseModel):
     datastr = CharField(null=True)  # JSON-encoded object
 
     def json(self):
+        created = self.created
+        if isinstance(created, str):
+            created = iso8601.parse_date(created)
         return {
             "id": self.id,
-            "created": iso8601.parse_date(self.created)
-            .astimezone(timezone.utc)
-            .isoformat(),
+            "created": created.astimezone(timezone.utc).isoformat(),
             "name": self.name,
             "type": self.type,
             "client": self.client,
@@ -110,9 +136,12 @@ class BucketModel(BaseModel):
 
 
 class EventModel(BaseModel):
+    # Events are covered by the composite (bucket_id, timestamp) index created
+    # in auto_migrate(); it is kept out of the model so create_table doesn't
+    # build it before auto_migrate has dropped the old single-column indexes.
     id = AutoField()
-    bucket = ForeignKeyField(BucketModel, backref="events", index=True)
-    timestamp = DateTimeField(index=True, default=lambda: datetime.now(timezone.utc))
+    bucket = ForeignKeyField(BucketModel, backref="events", index=False)
+    timestamp = DateTimeField(default=lambda: datetime.now(timezone.utc))
     duration = DecimalField()
     datastr = CharField()
 
@@ -144,15 +173,19 @@ class PeeweeStorage(AbstractStorage):
         if not filepath:
             filename = (
                 "peewee-sqlite"
-                + ("-testing" if testing else "")
+                + legacy_testing_suffix(testing)
                 + f".v{LATEST_VERSION}"
                 + ".db"
             )
             filepath = os.path.join(data_dir, filename)
+        maybe_recover_malformed_sqlite(filepath)
         self.db = _db
-        self.db.init(filepath, pragmas={
-            "journal_mode": "wal",
-        })
+        self.db.init(
+            filepath,
+            pragmas={
+                "journal_mode": "wal",
+            },
+        )
         logger.info(f"Using database file: {filepath}")
         self.db.connect()
 
@@ -174,6 +207,64 @@ class PeeweeStorage(AbstractStorage):
 
     def buckets(self) -> Dict[str, Dict[str, Any]]:
         return {bucket.id: bucket.json() for bucket in BucketModel.select()}
+
+    def has_bucket(self, bucket_id: str) -> bool:
+        key = (
+            BucketModel.select(BucketModel.key)
+            .where(BucketModel.id == bucket_id)
+            .scalar()
+        )
+        if key is None:
+            self.bucket_keys.pop(bucket_id, None)
+            return False
+        # A cold lookup may discover a bucket created by another connection.
+        # Update the key used by subsequent event reads as well as existence.
+        self.bucket_keys[bucket_id] = key
+        return True
+
+    def buckets_with_last_updated(self) -> Dict[str, Dict[str, Any]]:
+        # The correlated seek uses (bucket_id, timestamp), including empty buckets.
+        latest = (
+            EventModel.select(EventModel.id)
+            .where(EventModel.bucket == BucketModel.key)
+            .order_by(EventModel.timestamp.desc())
+            .limit(1)
+        )
+        query = BucketModel.select(
+            BucketModel,
+            EventModel.timestamp.alias("last_timestamp"),
+            EventModel.duration.alias("last_duration"),
+        ).join(EventModel, peewee.JOIN.LEFT_OUTER, on=(EventModel.id == latest))
+        buckets = {}
+        for row in query.objects().iterator():
+            metadata = row.json()
+            if row.last_timestamp is not None:
+                event = Event(
+                    timestamp=row.last_timestamp, duration=float(row.last_duration)
+                )
+                metadata["last_updated"] = (
+                    event.timestamp + event.duration
+                ).isoformat()
+            buckets[row.id] = metadata
+        return buckets
+
+    def iter_events(self, bucket_id):
+        cursor = self.db.execute_sql(
+            "SELECT id, timestamp, duration, datastr FROM eventmodel "
+            # Same order as get_events (aw-core#163), so exports match queries
+            "WHERE bucket_id = ? ORDER BY timestamp DESC, duration ASC, id ASC",
+            (self.bucket_keys[bucket_id],),
+        )
+        try:
+            for event_id, timestamp, duration, datastr in cursor:
+                yield Event(
+                    id=event_id,
+                    timestamp=timestamp,
+                    duration=float(duration),
+                    data=json.loads(datastr),
+                )
+        finally:
+            cursor.close()
 
     def create_bucket(
         self,
@@ -244,38 +335,56 @@ class PeeweeStorage(AbstractStorage):
         else:
             raise ValueError("Bucket did not exist, could not get metadata")
 
+    def _check_event_bucket(self, bucket_id: str, event: Event) -> None:
+        if event.id is not None:
+            foreign = (
+                EventModel.select()
+                .where(EventModel.id == event.id)
+                .where(EventModel.bucket != self.bucket_keys[bucket_id])
+                .exists()
+            )
+            if foreign:
+                raise ValueError(f"Event ID {event.id} belongs to another bucket")
+
     def insert_one(self, bucket_id: str, event: Event) -> Event:
-        e = EventModel.from_event(self.bucket_keys[bucket_id], event)
-        e.save()
-        event.id = e.id
+        # Reserve the writer before reading ownership to avoid stale WAL snapshots.
+        with self.db.atomic("IMMEDIATE"):
+            self._check_event_bucket(bucket_id, event)
+            e = EventModel.from_event(self.bucket_keys[bucket_id], event)
+            e.save()
+            event.id = e.id
         return event
 
     def insert_many(self, bucket_id, events: List[Event]) -> None:
         # NOTE: Events need to be handled differently depending on
         #       if they're upserts or inserts (have id's or not).
+        with self.db.atomic("IMMEDIATE"):
+            # Reject the entire batch before writing even its valid events.
+            for event in events:
+                self._check_event_bucket(bucket_id, event)
 
-        # These events are updates which need to be applied one by one
-        events_updates = [e for e in events if e.id is not None]
-        for e in events_updates:
-            self.insert_one(bucket_id, e)
+            # These events are updates which need to be applied one by one
+            events_updates = [e for e in events if e.id is not None]
+            for e in events_updates:
+                self.insert_one(bucket_id, e)
 
-        # These events can be inserted with insert_many
-        events_dictlist = [
-            {
-                "bucket": self.bucket_keys[bucket_id],
-                "timestamp": event.timestamp,
-                "duration": event.duration.total_seconds(),
-                "datastr": json.dumps(event.data),
-            }
-            for event in events
-            if event.id is None
-        ]
+            # These events can be inserted with insert_many
+            events_dictlist = [
+                {
+                    "bucket": self.bucket_keys[bucket_id],
+                    "timestamp": event.timestamp,
+                    "duration": event.duration.total_seconds(),
+                    "datastr": json.dumps(event.data),
+                }
+                for event in events
+                if event.id is None
+            ]
 
-        # Chunking into lists of length 100 is needed here due to SQLITE_MAX_COMPOUND_SELECT
-        # and SQLITE_LIMIT_VARIABLE_NUMBER under Windows.
-        # See: https://github.com/coleifer/peewee/issues/948
-        for chunk in chunks(events_dictlist, 100):
-            EventModel.insert_many(chunk).execute()
+            # Chunking into lists of length 100 is needed here due to SQLITE_MAX_COMPOUND_SELECT
+            # and SQLITE_LIMIT_VARIABLE_NUMBER under Windows.
+            # See: https://github.com/coleifer/peewee/issues/948
+            for chunk in chunks(events_dictlist, 100):
+                EventModel.insert_many(chunk).execute()
 
     def _get_event(self, bucket_id, event_id) -> Optional[EventModel]:
         try:
@@ -314,13 +423,19 @@ class PeeweeStorage(AbstractStorage):
         )
 
     def replace(self, bucket_id, event_id, event):
-        e = self._get_event(bucket_id, event_id)
-        e.timestamp = event.timestamp
-        e.duration = event.duration.total_seconds()
-        e.datastr = json.dumps(event.data)
-        e.save()
-        event.id = e.id
-        return event
+        updated = (
+            EventModel.update(
+                timestamp=event.timestamp,
+                duration=event.duration.total_seconds(),
+                datastr=json.dumps(event.data),
+            )
+            .where(EventModel.id == event_id)
+            .where(EventModel.bucket == self.bucket_keys[bucket_id])
+            .execute()
+        )
+        if updated:
+            event.id = event_id
+        return bool(updated)
 
     def get_event(
         self,
@@ -360,7 +475,16 @@ class PeeweeStorage(AbstractStorage):
         q = (
             EventModel.select()
             .where(EventModel.bucket == self.bucket_keys[bucket_id])
-            .order_by(EventModel.timestamp.desc())
+            # Tie-break equal timestamps like aw-server-rust
+            # (starttime DESC, endtime ASC, id ASC) so the order is deterministic
+            # and the same on both servers (aw-core#163).
+            # SQLite only sorts within runs of equal timestamps here, the index
+            # still serves the range scan and the primary order.
+            .order_by(
+                EventModel.timestamp.desc(),
+                EventModel.duration.asc(),
+                EventModel.id.asc(),
+            )
             .limit(limit)
         )
 

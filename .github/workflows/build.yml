@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [ master ]
 
+# One run per workflow and ref. On PRs a new push cancels the superseded run.
+# On master the running build finishes, and queued intermediates collapse to
+# the newest commit, so a burst of merges doesn't queue a full build each.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Test on ${{ matrix.os }}, py-${{ matrix.python_version }}
@@ -14,7 +21,8 @@ jobs:
       RELEASE: false
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macOS-latest]
+        # Python 3.8 is unavailable on Ubuntu 26.04 (ubuntu-latest).
+        os: [ubuntu-22.04, windows-latest, macOS-latest]
         python_version: [3.8]
     steps:
     - uses: actions/checkout@v3
