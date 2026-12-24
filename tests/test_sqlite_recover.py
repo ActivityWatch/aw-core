@@ -712,7 +712,7 @@ def test_python_fallback_does_not_try_every_rowid_of_a_dead_table(
     monkeypatch.setattr(sqlite_recover, "_open_ro", counting_open_ro)
     monkeypatch.setattr(sqlite_recover, "_MAX_FAILED_PROBES", 100)
     sqlite_recover._recover_with_python(path, str(tmp_path / "out.db"))
-    assert opened < 100 + len(starts) + 1100  # 1,024 for the two open-ended ranges
+    assert opened < 100 + 5 * len(starts) + 1100  # 1,024 for the two open-ended ranges
 
 
 def test_python_fallback_resumes_after_a_long_dead_stretch(tmp_path, monkeypatch):
@@ -731,6 +731,51 @@ def test_python_fallback_resumes_after_a_long_dead_stretch(tmp_path, monkeypatch
         lost += int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
         _damage(path, leaf * _PAGE, bytes(_PAGE))
     assert _recovered_events(path) == 2000 - lost
+
+
+def test_python_fallback_keeps_good_rows_of_a_page_after_a_long_dead_stretch(
+    tmp_path, monkeypatch
+):
+    """Once the failed-probe budget is spent, the page right after the damage
+    must still give up its readable rows when one payload on it is bad."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    monkeypatch.setattr(sqlite_recover, "_MAX_FAILED_PROBES", 50)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    leaves = _event_leaves(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    counts = [
+        int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        for leaf in leaves
+    ]
+    # The second event of the page that follows the dead stretch.
+    big_id = sum(counts[:15]) + 2
+    con = sqlite3.connect(path)
+    con.execute(
+        "UPDATE eventmodel SET datastr = ? WHERE id = ?",
+        ('{"app": "t", "title": "' + "x" * 20000 + '"}', big_id),
+    )
+    con.commit()
+    con.close()
+    _checkpoint_and_close(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    overflow = next(
+        p
+        for p in range(1, len(data) // _PAGE)
+        if data[p * _PAGE + 4 : (p + 1) * _PAGE] == b"x" * (_PAGE - 4)
+        and int.from_bytes(data[p * _PAGE : p * _PAGE + 4], "big") != 0
+    )
+    _damage(path, overflow * _PAGE, bytes(4))
+    leaves = _event_leaves(path)
+    lost = 0
+    for leaf in leaves[5:15]:
+        lost += int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        _damage(path, leaf * _PAGE, bytes(_PAGE))
+    assert _recovered_events(path) == 2000 - lost - 1
 
 
 def test_events_with_invalid_utf8_are_repaired_not_fatal(tmp_path):

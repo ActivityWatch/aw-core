@@ -466,6 +466,9 @@ _MAX_PROBES = 4096
 # read whole. With a damaged root page no rowid can be read, and trying each of
 # millions would hold up the start for minutes.
 _MAX_FAILED_PROBES = 20000
+# Once that is spent, each page still gets this many failed rowids in a row, so a
+# page with a few bad payloads gives up its readable rows after a dead stretch.
+_SPENT_PAGE_PROBES = 4
 
 
 def _varint(buf: bytes) -> int:
@@ -578,8 +581,9 @@ def _copy_rows_around_damage(
                 logger.debug("Page of %s from rowid %s: %s", ident, lo, exc)
             if after - lo <= _MAX_PROBES:
                 # A bad cell can end the read above early, without an error.
+                run = 0
                 for key in range(lo, after):
-                    if failed >= _MAX_FAILED_PROBES:
+                    if failed >= _MAX_FAILED_PROBES and run >= _SPENT_PAGE_PROBES:
                         break
                     if key in seen:
                         continue
@@ -587,9 +591,10 @@ def _copy_rows_around_damage(
                         for row in rows(f"{select} = ?", key):
                             if row[0] == key:
                                 save(row)
-                        failed = 0
+                        failed = run = 0
                     except sqlite3.Error:
                         failed += 1
+                        run += 1
                 continue
             key = lo
             while key <= hi:
