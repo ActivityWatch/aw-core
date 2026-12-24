@@ -8,6 +8,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Tuple,
 )
 
 import iso8601
@@ -195,6 +196,16 @@ def _decode_event_data(
     return parsed
 
 
+# What a damaged row raises: bad JSON or timestamp, wrong type, absurd duration
+_UNREADABLE_ROW = (ValueError, TypeError, ArithmeticError)
+
+
+def _log_unreadable_event(bucket_id: str, event_id: Any, error: Exception) -> None:
+    logger.warning(
+        f"Leaving out unreadable event {event_id} of bucket '{bucket_id}': {error}"
+    )
+
+
 def _parse_db_timestamp(ts: Any) -> datetime:
     parsed = _timestamp_parse(ts)
     return parsed if parsed.tzinfo is timezone.utc else parsed.astimezone(timezone.utc)
@@ -338,12 +349,19 @@ class PeeweeStorage(AbstractStorage):
         for row in query.objects().iterator():
             metadata = row.json()
             if row.last_timestamp is not None:
-                event = Event(
-                    timestamp=row.last_timestamp, duration=float(row.last_duration)
-                )
-                metadata["last_updated"] = (
-                    event.timestamp + event.duration
-                ).isoformat()
+                try:
+                    event = Event(
+                        timestamp=row.last_timestamp,
+                        duration=float(row.last_duration),
+                    )
+                    metadata["last_updated"] = (
+                        event.timestamp + event.duration
+                    ).isoformat()
+                except _UNREADABLE_ROW as e:
+                    logger.warning(
+                        f"Unreadable last event of bucket '{row.id}', "
+                        f"not reporting last_updated: {e}"
+                    )
             buckets[row.id] = metadata
         return buckets
 
@@ -357,12 +375,17 @@ class PeeweeStorage(AbstractStorage):
         flat_cache: Dict[str, Dict[str, Any]] = {}
         try:
             for event_id, timestamp, duration, datastr in cursor:
-                yield Event._from_trusted(
-                    event_id,
-                    _parse_db_timestamp(timestamp),
-                    timedelta(seconds=float(duration)),
-                    _decode_event_data(datastr, flat_cache),
-                )
+                try:
+                    event = Event._from_trusted(
+                        event_id,
+                        _parse_db_timestamp(timestamp),
+                        timedelta(seconds=float(duration)),
+                        _decode_event_data(datastr, flat_cache),
+                    )
+                except _UNREADABLE_ROW as e:
+                    _log_unreadable_event(bucket_id, event_id, e)
+                    continue
+                yield event
         finally:
             cursor.close()
 
@@ -620,21 +643,45 @@ class PeeweeStorage(AbstractStorage):
             + " AND ".join(clauses)
             + " ORDER BY timestamp DESC, duration ASC, id ASC"
         )
-        if limit is not None and limit >= 0:
-            sql += " LIMIT ?"
-            params.append(limit)
+        sql += " LIMIT ?"
+        # -1 is SQLite's "no limit"
+        wanted = limit if limit is not None and limit >= 0 else -1
 
-        cursor = self.db.execute_sql(sql, params)
+        # Normalize trim bounds once (matching Event._timestamp_parse ms truncation)
+        trim_start = _parse_db_timestamp(starttime) if starttime is not None else None
+        trim_end = _parse_db_timestamp(endtime) if endtime is not None else None
+
+        # An unreadable row must not use up one of the `limit` places. If one
+        # did, read again without a LIMIT, until there are enough events.
+        for rows in (wanted, -1):
+            cursor = self.db.execute_sql(sql, params + [rows])
+            try:
+                events, unreadable = self._read_events(
+                    cursor, bucket_id, wanted, trim_start, trim_end
+                )
+            finally:
+                cursor.close()
+            if not (unreadable and len(events) < wanted):
+                break
+        return events
+
+    def _read_events(
+        self,
+        cursor,
+        bucket_id: str,
+        wanted: int,
+        trim_start: Optional[datetime],
+        trim_end: Optional[datetime],
+    ) -> Tuple[List[Event], bool]:
+        """Up to `wanted` (-1: all) events, and whether a row was left out"""
         events: List[Event] = []
+        unreadable = False
         flat_cache: Dict[str, Dict[str, Any]] = {}
-        try:
-            # Normalize trim bounds once (matching Event._timestamp_parse ms truncation)
-            trim_start = (
-                _parse_db_timestamp(starttime) if starttime is not None else None
-            )
-            trim_end = _parse_db_timestamp(endtime) if endtime is not None else None
-            append = events.append
-            for event_id, raw_ts, raw_dur, datastr in cursor:
+        append = events.append
+        for event_id, raw_ts, raw_dur, datastr in cursor:
+            if len(events) == wanted:
+                break
+            try:
                 ts = _parse_db_timestamp(raw_ts)
                 dur = timedelta(seconds=float(raw_dur))
                 if trim_start is not None and ts < trim_start:
@@ -642,18 +689,13 @@ class PeeweeStorage(AbstractStorage):
                     ts = trim_start
                 if trim_end is not None and ts + dur > trim_end:
                     dur = trim_end - ts
-                append(
-                    Event._from_trusted(
-                        event_id,
-                        ts,
-                        dur,
-                        _decode_event_data(datastr, flat_cache),
-                    )
-                )
-        finally:
-            cursor.close()
-
-        return events
+                data = _decode_event_data(datastr, flat_cache)
+            except _UNREADABLE_ROW as e:
+                _log_unreadable_event(bucket_id, event_id, e)
+                unreadable = True
+                continue
+            append(Event._from_trusted(event_id, ts, dur, data))
+        return events, unreadable
 
     def get_eventcount(
         self,

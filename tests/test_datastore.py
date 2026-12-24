@@ -5,11 +5,11 @@ from datetime import datetime, timedelta, timezone, tzinfo
 import iso8601
 import pytest
 from aw_core.models import Event
-from aw_datastore import get_storage_methods
+from aw_datastore import Datastore, get_storage_methods
 from aw_datastore.storages import PeeweeStorage, SqliteStorage
 
 from . import context  # noqa: F401
-from .utils import param_datastore_objects, param_testing_buckets_cm
+from .utils import TempTestBucket, param_datastore_objects, param_testing_buckets_cm
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -689,3 +689,49 @@ def test_get_eventcount(bucket_cm):
         )
         assert bucket.get_eventcount(endtime=now + timedelta(seconds=1)) == 5
         assert bucket.get_eventcount(starttime=now + timedelta(seconds=1)) == 1
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [
+        ("datastr", '{"title": "cut'),
+        ("timestamp", "not-a-time"),
+        ("duration", 1e20),
+    ],
+)
+def test_one_unreadable_event_does_not_fail_the_others(caplog, column, value):
+    # The default testing database, like the other tests: peewee has one global
+    # connection, so opening another file would move theirs too
+    datastore = Datastore(PeeweeStorage, testing=True)
+    storage = datastore.storage_strategy
+    with TempTestBucket(datastore) as bucket:
+        bid = bucket.bucket_id
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        ids = [
+            bucket.insert(
+                Event(timestamp=base + timedelta(minutes=i), duration=10, data={"i": i})
+            ).id
+            for i in range(3)
+        ]
+        # The newest row, so that it is also the one a limit of 1 reads first
+        storage.db.execute_sql(
+            f"UPDATE eventmodel SET {column} = ? WHERE id = ?", (value, ids[2])
+        )
+
+        def read(events):
+            return [e.data["i"] for e in events]
+
+        assert read(storage.get_events(bid, -1)) == [1, 0]
+        assert read(storage.get_events(bid, 0)) == []
+        assert read(storage.get_events(bid, 1)) == [1]
+        assert read(storage.get_events(bid, 2)) == [1, 0]
+        assert read(storage.get_events(bid, 5)) == [1, 0]
+        assert read(storage.iter_events(bid)) == [1, 0]
+        assert bid in storage.buckets_with_last_updated()
+        assert f"unreadable event {ids[2]} of bucket '{bid}'" in caplog.text
+
+        # Several in a row
+        storage.db.execute_sql(
+            f"UPDATE eventmodel SET {column} = ? WHERE id = ?", (value, ids[1])
+        )
+        assert read(storage.get_events(bid, 1)) == [0]
