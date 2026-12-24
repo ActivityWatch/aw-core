@@ -20,6 +20,7 @@ Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -27,6 +28,8 @@ import sqlite3
 import stat
 import subprocess
 from datetime import datetime, timezone
+
+import iso8601
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +96,7 @@ def maybe_recover_malformed_sqlite(path: str) -> str | None:
             or os.path.getsize(tmp_dest) == 0
         ):
             raise SqliteRecoverError("recovery produced no database file")
+        _drop_unreadable_events(tmp_dest)
         _reconstruct_missing_buckets(tmp_dest)
         if not is_sqlite_healthy(tmp_dest):
             raise SqliteRecoverError("recovered file still fails PRAGMA quick_check")
@@ -297,6 +301,39 @@ def _recover_with_dump(sqlite_bin: str, src: str, dest: str) -> bool:
             (dump.stderr or "").strip()[:200],
         )
     return os.path.exists(dest) and os.path.getsize(dest) > 0
+
+
+def _drop_unreadable_events(path: str) -> None:
+    """Drop events that the server cannot decode.
+
+    One of them in a bucket is enough for every query on that bucket to fail.
+    """
+    con = sqlite3.connect(path)
+    try:
+        if "eventmodel" not in _table_names(con):
+            return
+        bad = [
+            (row[0],)
+            for row in con.execute(
+                "SELECT rowid, timestamp, duration, datastr FROM eventmodel"
+            )
+            if not _is_readable_event(*row[1:])
+        ]
+        con.executemany("DELETE FROM eventmodel WHERE rowid=?", bad)
+        con.commit()
+    finally:
+        con.close()
+    if bad:
+        logger.warning("Left out %s damaged event(s)", len(bad))
+
+
+def _is_readable_event(timestamp, duration, datastr) -> bool:
+    try:
+        iso8601.parse_date(timestamp)
+        float(duration)
+        return isinstance(json.loads(datastr), dict)
+    except (iso8601.ParseError, TypeError, ValueError):
+        return False
 
 
 def _ident(name: str) -> str:

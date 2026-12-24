@@ -681,3 +681,23 @@ def test_python_fallback_ends_on_a_half_written_page(tmp_path, monkeypatch):
     _damage(path, leaves[20] * _PAGE + 100, bytes(_PAGE - 100))
     _damage(path, leaves[21] * _PAGE, bytes(_PAGE))
     assert _recovered_events(path) == 2000 - lost
+
+
+def test_recovery_leaves_out_events_the_server_cannot_read(tmp_path):
+    """One event with broken JSON makes every query on its bucket fail."""
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE eventmodel SET datastr = '{\"app\": ' WHERE id = 7")
+    con.execute("UPDATE eventmodel SET timestamp = 'x' WHERE id = 8")
+    con.commit()
+    con.close()
+    _checkpoint_and_close(path)
+    leaf = _event_leaves(path)[20]
+    with open(path, "rb") as fh:
+        fh.seek(leaf * _PAGE + 3)
+        lost = int.from_bytes(fh.read(2), "big")
+    _damage(path, leaf * _PAGE, bytes(_PAGE))
+    store = PeeweeStorage(testing=True, filepath=path)
+    assert len(store.get_events("aw-watcher-window", limit=-1)) == 2000 - lost - 2
+    _db.close()
