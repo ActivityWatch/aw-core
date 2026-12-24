@@ -192,7 +192,7 @@ def _keep_python_copy_if_better(src: str, dest: str) -> None:
     try:
         _prepare_recovery_file(dest, alt)
         if _recover_with_python(src, alt):
-            dumped, copied = _salvaged(dest), _salvaged(alt)
+            dumped, copied = _usable(dest), _usable(alt)
             if copied > dumped:
                 logger.warning(
                     "sqlite3 .dump salvaged %s events, row copy %s; using row copy",
@@ -205,6 +205,16 @@ def _keep_python_copy_if_better(src: str, dest: str) -> None:
         logger.info("Python row copy not compared with the dump: %s", exc)
     finally:
         _remove_if_exists(alt)
+
+
+def _usable(path: str) -> tuple[int, int]:
+    """Like ``_salvaged``, after dropping the events that will not be kept anyway."""
+    try:
+        _drop_unreadable_events(path)
+    except sqlite3.Error as exc:
+        logger.info("Recovered copy %s is not readable: %s", path, exc)
+        return -1, -1
+    return _salvaged(path)
 
 
 def _salvaged(path: str) -> tuple[int, int]:
@@ -304,21 +314,31 @@ def _recover_with_dump(sqlite_bin: str, src: str, dest: str) -> bool:
 
 
 def _drop_unreadable_events(path: str) -> None:
-    """Drop events that the server cannot decode.
+    """Drop events that the server cannot decode, and repair their text if possible.
 
     One of them in a bucket is enough for every query on that bucket to fail.
     """
     con = sqlite3.connect(path)
+    bad = []
+    garbled = []
     try:
         if "eventmodel" not in _table_names(con):
             return
-        bad = [
-            (row[0],)
-            for row in con.execute(
-                "SELECT rowid, timestamp, duration, datastr FROM eventmodel"
-            )
-            if not _is_readable_event(*row[1:])
-        ]
+        # .recover copies text that is not valid UTF-8 as it is. Reading it as
+        # str would raise here, and later on every request to the server.
+        con.text_factory = bytes
+        for rowid, *raw in con.execute(
+            "SELECT rowid, timestamp, duration, datastr FROM eventmodel"
+        ):
+            values = [
+                v.decode("utf-8", errors="replace") if isinstance(v, bytes) else v
+                for v in raw
+            ]
+            if not _is_readable_event(*values):
+                bad.append((rowid,))
+            elif values[2].encode() != raw[2]:
+                garbled.append((values[2], rowid))
+        con.executemany("UPDATE eventmodel SET datastr=? WHERE rowid=?", garbled)
         con.executemany("DELETE FROM eventmodel WHERE rowid=?", bad)
         con.commit()
     finally:
@@ -486,7 +506,9 @@ def _page_start_rowids(path: str) -> list[int]:
                 cells = int.from_bytes(page[3:5], "big")
                 for i in range(min(cells, (size - 12) // 2)):
                     at = int.from_bytes(page[12 + 2 * i : 14 + 2 * i], "big")
-                    starts.add(_varint(page[at + 4 : at + 13].ljust(9, b"\0")) + 1)
+                    last = _varint(page[at + 4 : at + 13].ljust(9, b"\0"))
+                    if last < _MAX_ROWID:  # a damaged cell can hold any value
+                        starts.add(last + 1)
     return sorted(starts)
 
 

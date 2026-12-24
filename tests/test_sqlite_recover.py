@@ -733,6 +733,72 @@ def test_python_fallback_resumes_after_a_long_dead_stretch(tmp_path, monkeypatch
     assert _recovered_events(path) == 2000 - lost
 
 
+def test_events_with_invalid_utf8_are_repaired_not_fatal(tmp_path):
+    """.recover copies damaged text as it is; the server has to be able to read it."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=30)
+    con = sqlite3.connect(path)
+    # {"app": "\\xff"} and {\\xff
+    con.execute(
+        "UPDATE eventmodel SET datastr = CAST(x'7b22617070223a2022ff227d' AS TEXT)"
+        " WHERE id = 7"
+    )
+    con.execute("UPDATE eventmodel SET datastr = CAST(x'7bff' AS TEXT) WHERE id = 8")
+    con.commit()
+    con.close()
+    sqlite_recover._drop_unreadable_events(path)
+    con = sqlite3.connect(path)
+    try:
+        rows = dict(con.execute("SELECT id, datastr FROM eventmodel").fetchall())
+    finally:
+        con.close()
+    assert len(rows) == 29
+    assert rows[7] == '{"app": "\ufffd"}'
+
+
+def test_dump_is_kept_when_the_row_copy_only_adds_garbage(tmp_path, monkeypatch):
+    """Events that are dropped later must not decide which copy is better."""
+    from aw_datastore.storages import sqlite_recover
+
+    dump = str(tmp_path / "dump.db")
+    copy = str(tmp_path / "copy.db")
+    _seed_peewee_db(dump, n_events=20)
+    _seed_peewee_db(copy, n_events=25)
+    con = sqlite3.connect(copy)
+    con.execute("UPDATE eventmodel SET datastr = '{' WHERE id <= 10")
+    con.commit()
+    con.close()
+
+    def fake_row_copy(_src, dest):
+        shutil.copy(copy, dest)
+        return True
+
+    monkeypatch.setattr(sqlite_recover, "_recover_with_python", fake_row_copy)
+    sqlite_recover._keep_python_copy_if_better("unused", dump)
+    assert _counts(dump)[0] == "20"
+
+
+def test_python_fallback_survives_a_separator_at_the_largest_rowid(tmp_path):
+    """A damaged separator key must not produce a rowid SQLite cannot bind."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    page = bytearray(_PAGE)
+    page[0] = 5  # interior table page with one cell at offset 100
+    page[3:5] = (1).to_bytes(2, "big")
+    page[12:14] = (100).to_bytes(2, "big")
+    page[104:113] = b"\xbf" + b"\xff" * 8  # 2**63 - 1
+    with open(path, "ab") as fh:
+        fh.write(page)
+    _damage(path, _event_leaves(path)[5] * _PAGE, bytes(_PAGE))
+    dest = str(tmp_path / "out.db")
+    assert sqlite_recover._recover_with_python(path, dest)
+    assert int(_counts(dest)[0]) > 1900
+
+
 def test_recovery_leaves_out_events_the_server_cannot_read(tmp_path):
     """One event with broken JSON makes every query on its bucket fail."""
     path = str(tmp_path / "a.db")
