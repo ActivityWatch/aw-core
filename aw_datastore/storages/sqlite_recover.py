@@ -342,6 +342,9 @@ def _ident(name: str) -> str:
 
 def _open_ro(path: str) -> sqlite3.Connection:
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # SQLite refuses every read from a file that is shorter than its header says,
+    # unless this is on. Nothing is written: the connection is read-only.
+    con.execute("PRAGMA writable_schema=ON")
     # Keep rows with damaged text, in a form the server can read back.
     con.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
     return con

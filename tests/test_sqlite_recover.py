@@ -701,3 +701,26 @@ def test_recovery_leaves_out_events_the_server_cannot_read(tmp_path):
     store = PeeweeStorage(testing=True, filepath=path)
     assert len(store.get_events("aw-watcher-window", limit=-1)) == 2000 - lost - 2
     _db.close()
+
+
+@pytest.mark.parametrize("left_over", [0, 100])
+def test_recovers_a_file_whose_end_is_missing(tmp_path, monkeypatch, left_over):
+    """SQLite reads nothing at all from a file shorter than its header says."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    _checkpoint_and_close(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    keep = len(data) // _PAGE - 5
+    lost = sum(
+        int.from_bytes(data[leaf * _PAGE + 3 : leaf * _PAGE + 5], "big")
+        for leaf in _event_leaves(path)
+        if leaf >= keep
+    )
+    assert 0 < lost < 1000
+    os.truncate(path, keep * _PAGE + left_over)
+    assert not is_sqlite_healthy(path)
+    assert _recovered_events(path) == 2000 - lost
