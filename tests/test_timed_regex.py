@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 
 import pytest
 from aw_core.models import Event
-from aw_transform import categorize, filter_keyvals_regex, timed_regex
-from aw_transform.classify import Rule
+from aw_transform import categorize, filter_keyvals_regex, tag, timed_regex
+from aw_transform.classify import Rule, compile_rules
+from aw_transform.filter_keyvals import _compile
 from aw_transform.timed_regex import MAX_TIMEOUTS, TimedPattern
 
 # With ``re``, SLOW doesn't finish within a lifetime on SLOW_VALUE.
@@ -19,6 +20,7 @@ SLOW_VALUE = "a" * 100 + "!"
 @pytest.fixture
 def short_timeout(monkeypatch):
     monkeypatch.setattr(timed_regex, "TIMEOUT_SECONDS", 0.05)
+    _compile.cache_clear()
 
 
 def _events(*titles):
@@ -45,12 +47,39 @@ def test_filter_keyvals_regex_with_slow_regex(short_timeout):
     assert [e.data["title"] for e in events] == ["aaa"]
 
 
-def test_slow_pattern_is_given_up(short_timeout, caplog):
+def test_slow_filter_is_remembered_across_queries(short_timeout, caplog):
+    for _ in range(MAX_TIMEOUTS + 2):
+        filter_keyvals_regex(_events(SLOW_VALUE), "title", SLOW)
+    assert len(caplog.records) == MAX_TIMEOUTS
+
+
+@pytest.mark.parametrize("transform", [categorize, tag])
+def test_timeout_is_not_remembered_as_no_match(short_timeout, monkeypatch, transform):
+    name = ["Slow"] if transform is categorize else "slow"
+    key = "$category" if transform is categorize else "$tags"
+    rules_key, classes = compile_rules([(name, {"regex": SLOW + "|!$"})])
+    pattern = classes[0][1].regex
+    real = pattern._regex
+
+    class Busy:
+        def search(self, value, timeout):
+            raise TimeoutError
+
+    monkeypatch.setattr(pattern, "_regex", Busy())
+    (event,) = transform(_events("aaa"), classes, rules_key)
+    assert event.data[key] == (["Uncategorized"] if transform is categorize else [])
+    monkeypatch.setattr(pattern, "_regex", real)
+    (event,) = transform(_events("aaa"), classes, rules_key)
+    assert event.data[key] == (name if transform is categorize else [name])
+
+
+def test_slow_pattern_still_matches_other_values(short_timeout, caplog):
     pattern = TimedPattern(SLOW)
     for i in range(MAX_TIMEOUTS + 5):
         assert not pattern.search(SLOW_VALUE + "!" * i)
     assert len(caplog.records) == MAX_TIMEOUTS
-    assert "will not be tried" in caplog.records[-1].getMessage()
+    assert "From now on" in caplog.records[-1].getMessage()
+    assert pattern.search("aaa")
 
 
 def test_other_threads_run_during_a_slow_match():

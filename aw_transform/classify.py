@@ -159,14 +159,19 @@ def _cached_plan(
     return plan
 
 
-def _matching(data: Dict[str, Any], plan: List[_Step], first_only: bool) -> list:
+def _matching(
+    data: Dict[str, Any], plan: List[_Step], first_only: bool
+) -> Tuple[list, bool]:
     """Classes whose rule matches any (selected) string value, like Rule.match.
+
+    The bool is False if a rule ran out of time, so that its class may be missing.
 
     String values are collected once per event instead of once per rule.
     """
     all_values = [v for v in data.values() if isinstance(v, str)]
     selected: Dict[Tuple[str, ...], List[str]] = {}
     found = []
+    complete = True
     for cls, search, keys in plan:
         if keys is None:
             values = all_values
@@ -177,12 +182,15 @@ def _matching(data: Dict[str, Any], plan: List[_Step], first_only: bool) -> list
                     v for v in (data.get(k) for k in keys) if isinstance(v, str)
                 ]
         for v in values:
-            if search(v):
+            matched = search(v)
+            if matched is None:
+                complete = False
+            elif matched:
                 found.append(cls)
                 if first_only:
-                    return found
+                    return found, complete
                 break
-    return found
+    return found, complete
 
 
 def categorize(
@@ -193,7 +201,8 @@ def categorize(
     """Set ``$category`` on each event.
 
     Results are memoized per distinct event data within the call, and also
-    across calls when ``rules_key`` (from :func:`compile_rules`) is given.
+    across calls when ``rules_key`` (from :func:`compile_rules`) is given, unless
+    a rule ran out of time.
     """
     plan = _cached_plan(classes, rules_key, for_category=True)
     cache: Dict[str, Tuple[str, ...]] = {}
@@ -205,9 +214,9 @@ def categorize(
             if memo_key is not None:
                 category = _category_memo.get(memo_key)
             if category is None:
-                match = _matching(e.data, plan, first_only=True)
+                match, complete = _matching(e.data, plan, first_only=True)
                 category = tuple(match[0]) if match else ("Uncategorized",)
-                if memo_key is not None:
+                if memo_key is not None and complete:
                     _category_memo.put(memo_key, category)
             cache[key] = category
         e.data["$category"] = list(category)
@@ -259,8 +268,9 @@ def tag(
             if memo_key is not None:
                 tags = _tag_memo.get(memo_key)
             if tags is None:
-                tags = tuple(_sorted_tags(_matching(e.data, plan, first_only=False)))
-                if memo_key is not None:
+                found, complete = _matching(e.data, plan, first_only=False)
+                tags = tuple(_sorted_tags(found))
+                if memo_key is not None and complete:
                     _tag_memo.put(memo_key, tags)
             cache[key] = tags
         e.data["$tags"] = list(tags)
