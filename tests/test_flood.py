@@ -306,7 +306,13 @@ def test_flood_negative_duration_events_are_dropped():
     ]
 
     # A lone negative-duration event must not survive either.
-    assert flood([Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})], pulsetime=5) == []
+    assert (
+        flood(
+            [Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})],
+            pulsetime=5,
+        )
+        == []
+    )
 
 
 def test_flood_preserves_standalone_zero_duration_bridge():
@@ -363,3 +369,26 @@ def test_flood_zero_marker_inside_merged_equal_data_span_is_skipped():
     without_marker = flood([events[0], events[1], events[3]])
     assert flood(events) == without_marker
     assert sum((e.duration for e in flood(events)), timedelta()) == 13 * td1s
+
+
+def test_flood_mixed_stream_preserves_ids_and_isolates_data():
+    # Covers sorting, negative-duration drop, equal-data chain merge,
+    # differing-data midpoint split, overlap normalization, and shallow-copy
+    # isolation of output Event.data dicts.
+    d_a = {"app": "a"}
+    d_b = {"app": "b"}
+    events = [
+        Event(id=3, timestamp=now + 10 * td1s, duration=2, data=d_b),
+        Event(id=1, timestamp=now, duration=4, data=d_a),
+        Event(id=2, timestamp=now + 6 * td1s, duration=2, data=d_a),
+        Event(id=9, timestamp=now + 3 * td1s, duration=-1, data=d_b),
+    ]
+    result = flood(events)
+    assert result == [
+        Event(id=1, timestamp=now, duration=9, data={"app": "a"}),
+        Event(id=3, timestamp=now + 9 * td1s, duration=3, data={"app": "b"}),
+    ]
+    assert result[0].id == 1
+    assert result[1].id == 3
+    result[0].data["app"] = "mutated"
+    assert d_a["app"] == "a"

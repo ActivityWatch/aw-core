@@ -32,22 +32,28 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     #       carefully considered by anyone wishing to edit it, see:
     #        - https://github.com/ActivityWatch/aw-core/pull/73
 
-    # flood only reassigns timestamp/duration (never mutates data in place), so
-    # copy one level deep instead of deep-copying the whole list; deepcopy was a
-    # measurable share of the year-long Activity query
-    # (ActivityWatch/activitywatch#1545).
-    events = [
-        Event(id=e.id, timestamp=e.timestamp, duration=e.duration, data=dict(e.data))
-        for e in events
-    ]
+    if not events:
+        return []
+
+    zero = timedelta(0)
+    pulsetime_td = timedelta(seconds=pulsetime)
+    # If negative gaps are smaller than this, prune them to become zero
+    negative_gap_trim_thres = timedelta(seconds=0.1)
+    neg_trim = -negative_gap_trim_thres
+
+    # Unpack Event properties once into plain [ts, dur, data, id] records so the
+    # sort, visibility filter, pairwise pass, and normalization pass avoid
+    # millions of Event._hasprop / property getter+setter calls.
+    raw: List[list] = [[e.timestamp, e.duration, e.data, e.id] for e in events]
     # Sort by (timestamp, duration) so shorter same-timestamp events come first.
     # This matches aw-server-rust's sort_by_timestamp behavior and ensures
     # a well-defined processing order when events share the same timestamp.
-    events = sorted(events, key=lambda e: (e.timestamp, e.duration))
+    raw.sort(key=lambda r: (r[0], r[1]))
+
     # Only skip zero markers inside the preceding retained event. Standalone
     # and endpoint markers can bridge short gaps. An older event's maximum end
     # is not the boundary: normalization gives the later event precedence.
-    visible_events: List[Event] = []
+    visible: List[list] = []
     # Span of the retained event the next marker is checked against. An
     # overlapping equal-data event merges into it later in the pairwise pass, so
     # it extends the span instead of replacing it: a marker inside the merged
@@ -55,120 +61,129 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     span_data: Optional[dict] = None
     span_start: Optional[datetime] = None
     span_end: Optional[datetime] = None
-    for event in events:
+    for rec in raw:
+        ts, dur, data = rec[0], rec[1], rec[2]
         # Negative durations are invalid (they can still be inserted, since
         # Event's duration setter has no sign check). Rust drops them before
         # the pairwise pass (aw-transform/src/flood.rs); do the same here, or
         # the midpoint rule below would rewrite them into positive coverage.
-        if event.duration < timedelta(0):
+        if dur < zero:
             continue
-        event_end = event.timestamp + event.duration
-        if visible_events and event.duration == timedelta(0):
+        event_end = ts + dur
+        if visible and dur == zero:
             if (
                 span_start is not None
                 and span_end is not None
-                and span_start <= event.timestamp < span_end
+                and span_start <= ts < span_end
             ):
                 continue
         elif (
             span_data is not None
-            and event.data == span_data
+            and data == span_data
             and span_end is not None
-            and event.timestamp <= span_end
+            and ts <= span_end
         ):
-            span_end = max(span_end, event_end)
+            if event_end > span_end:
+                span_end = event_end
         else:
-            span_data, span_start, span_end = event.data, event.timestamp, event_end
-        visible_events.append(event)
-    events = visible_events
-
-    # If negative gaps are smaller than this, prune them to become zero
-    negative_gap_trim_thres = timedelta(seconds=0.1)
+            span_data, span_start, span_end = data, ts, event_end
+        visible.append(rec)
 
     warned_about_negative_gap_safe = False
     warned_about_negative_gap_unsafe = False
 
-    for e1, e2 in zip(events[:-1], events[1:]):
-        gap = e2.timestamp - (e1.timestamp + e1.duration)
+    n_vis = len(visible)
+    for i in range(n_vis - 1):
+        e1 = visible[i]
+        e2 = visible[i + 1]
+        e1_ts, e1_dur, e1_data = e1[0], e1[1], e1[2]
+        e2_ts, e2_dur, e2_data = e2[0], e2[1], e2[2]
+        e1_end = e1_ts + e1_dur
+        gap = e2_ts - e1_end
 
         # Sanity check in case events overlap
-        if gap < timedelta(0) and e1.data == e2.data:
+        if gap < zero and e1_data == e2_data:
             # Events with negative gap but same data can safely be merged
-            start = min(e1.timestamp, e2.timestamp)
-            end = max(e1.timestamp + e1.duration, e2.timestamp + e2.duration)
-            e1.timestamp, e1.duration = start, (end - start)
-            e2.timestamp, e2.duration = end, timedelta(0)
+            start = e1_ts if e1_ts <= e2_ts else e2_ts
+            e2_end = e2_ts + e2_dur
+            end = e1_end if e1_end >= e2_end else e2_end
+            e1[0] = start
+            e1[1] = end - start
+            e2[0] = end
+            e2[1] = zero
             if not warned_about_negative_gap_safe:
                 logger.warning(
                     f"Gap was of negative duration but could be safely merged ({gap.total_seconds()}s). This message will only show once per batch."
                 )
                 warned_about_negative_gap_safe = True
-        elif gap < -negative_gap_trim_thres and not warned_about_negative_gap_unsafe:
+        elif gap < neg_trim and not warned_about_negative_gap_unsafe:
             # Events with negative gap but differing data cannot be merged safely
             logger.warning(
                 f"Gap was of negative duration and could NOT be safely merged ({gap.total_seconds()}s). This warning will only show once per batch."
             )
             warned_about_negative_gap_unsafe = True
-            # logger.warning("Event 1 (id {}): {} {}".format(e1.id, e1.timestamp, e1.duration))
-            # logger.warning("Event 2 (id {}): {} {}".format(e2.id, e2.timestamp, e2.duration))
-        elif -negative_gap_trim_thres < gap <= timedelta(seconds=pulsetime):
-            e2_end = e2.timestamp + e2.duration
+        elif neg_trim < gap <= pulsetime_td:
+            e2_end = e2_ts + e2_dur
 
-            if e1.data == e2.data:
+            if e1_data == e2_data:
                 # Preserve the longer neighbour's extent while merging across
                 # the gap, matching the existing semantics for equal data.
-                if e1.duration >= e2.duration:
-                    e1.duration = e2_end - e1.timestamp
-                    e2.timestamp = e2_end
-                    e2.duration = timedelta(0)
+                if e1_dur >= e2_dur:
+                    e1[1] = e2_end - e1_ts
+                    e2[0] = e2_end
+                    e2[1] = zero
                 else:
-                    e2.timestamp = e1.timestamp
-                    e2.duration = e2_end - e2.timestamp
-                    e1.duration = timedelta(0)
+                    e2[0] = e1_ts
+                    e2[1] = e2_end - e1_ts
+                    e1[1] = zero
             else:
                 # The gap is an interval of uncertainty: without evidence that
                 # either neighbour owns more of it, split it at the midpoint.
-                midpoint = e1.timestamp + e1.duration + gap / 2
-                e1.duration = midpoint - e1.timestamp
-                e2.timestamp = midpoint
-                e2.duration = e2_end - midpoint
+                midpoint = e1_end + gap / 2
+                e1[1] = midpoint - e1_ts
+                e2[0] = midpoint
+                e2[1] = e2_end - midpoint
 
     # Pairwise flooding can mutate an event after its previous pair has already
     # been processed. Normalize the final stream so downstream consumers never
     # double-count overlapping time, and adjacent equal-data events are merged.
     # For differing data, the later event wins.
-    #
-    # Touching (not only overlapping) equal-data events are merged since the
-    # pairwise pass leaves a merged-away event as a zero-duration placeholder at
-    # the end of the merged event, so a chain of equal-data events can come out
-    # as adjacent pieces.
-    def _needs_merge(previous: Event, event: Event) -> bool:
-        previous_end = previous.timestamp + previous.duration
-        return previous_end > event.timestamp or (
-            previous_end == event.timestamp and previous.data == event.data
-        )
-
-    normalized: List[Event] = []
-    for event in (e for e in events if e.duration > timedelta(0)):
-        while normalized and _needs_merge(normalized[-1], event):
-            previous = normalized[-1]
-
-            if previous.data == event.data:
-                end = max(
-                    previous.timestamp + previous.duration,
-                    event.timestamp + event.duration,
-                )
-                previous.duration = end - previous.timestamp
+    normalized: List[list] = []
+    for rec in visible:
+        dur = rec[1]
+        if dur <= zero:
+            continue
+        ts, data = rec[0], rec[2]
+        while normalized:
+            prev = normalized[-1]
+            prev_ts, prev_dur, prev_data = prev[0], prev[1], prev[2]
+            prev_end = prev_ts + prev_dur
+            if not (prev_end > ts or (prev_end == ts and prev_data == data)):
+                normalized.append(rec)
                 break
 
-            previous.duration = event.timestamp - previous.timestamp
-            if previous.duration <= timedelta(0):
+            if prev_data == data:
+                ev_end = ts + dur
+                end = prev_end if prev_end >= ev_end else ev_end
+                prev[1] = end - prev_ts
+                break
+
+            new_prev_dur = ts - prev_ts
+            prev[1] = new_prev_dur
+            if new_prev_dur <= zero:
                 normalized.pop()
                 continue
 
-            normalized.append(event)
+            normalized.append(rec)
             break
         else:
-            normalized.append(event)
+            normalized.append(rec)
 
-    return normalized
+    # flood only reassigns timestamp/duration (never mutates data in place), so
+    # copy one level deep instead of deep-copying the whole list; deepcopy was a
+    # measurable share of the year-long Activity query
+    # (ActivityWatch/activitywatch#1545).
+    return [
+        Event(id=rec[3], timestamp=rec[0], duration=rec[1], data=dict(rec[2]))
+        for rec in normalized
+    ]
