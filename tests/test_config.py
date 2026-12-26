@@ -115,6 +115,18 @@ def test_old_file_that_sets_nothing_gets_the_explanation_once():
     assert [f.name for f in Path(config_dir).iterdir()] == [f"{appname}.toml"]
 
 
+def test_old_file_loses_the_second_hash():
+    # An older version put a # in front of comments in the defaults, too
+    config_file().write_text('[section]\n## api_key = ""\n#port = 5600\n')
+    load_config_toml(appname, "[section]\nport = 5600")
+    text = config_file().read_text()
+    assert text.endswith('[section]\n# api_key = ""\n#port = 5600\n')
+
+    # Doing what the explanation says works
+    config_file().write_text(text.replace('# api_key = ""', 'api_key = "x"'))
+    assert load_config_toml(appname, "")["section"]["api_key"] == "x"
+
+
 @pytest.mark.parametrize("text", ["", "[section]\nsomevalue = 600\n#other = 1\n"])
 def test_file_with_settings_or_empty_is_left_alone(text):
     config_file().write_text(text)

@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -72,7 +73,8 @@ def _add_how_to_change(path: str, config: str) -> None:
             return
         fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
         with open(fd, "w") as f:
-            f.write(_HOW_TO_CHANGE + config)
+            # Older versions wrote "## api_key": without one # it was still a comment
+            f.write(_HOW_TO_CHANGE + re.sub(r"^##", "#", config, flags=re.MULTILINE))
         new = os.stat(tmp_path)
         if (new.st_uid, new.st_gid) != (old.st_uid, old.st_gid):
             return  # e.g. run with sudo: the user could no longer save the file
