@@ -343,6 +343,38 @@ def test_filter_period_intersect_redundant_filters_scale(monkeypatch):
     assert comparisons <= 2 * n
 
 
+@pytest.mark.parametrize("first_event", [0, 300])
+def test_filter_period_intersect_nested_point_filters_scale(first_event):
+    """Point filters inside a longer filter must not be rescanned for every
+    overlapping source, whether the sources start before or after them."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+    n = 300
+    reads = 0
+
+    class CountedEvent(Event):
+        def __getitem__(self, key):
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(key)
+
+    starts = [first_event + i / 1000 for i in range(n)]
+    events = [
+        CountedEvent(timestamp=now + start * td1s, duration=20 * n * td1s)
+        for start in starts
+    ]
+    filters = [Event(timestamp=now, duration=10 * n * td1s)] + [
+        Event(timestamp=now + i * td1s, duration=0) for i in range(1, n)
+    ]
+    reads = 0
+    result = filter_period_intersect(events, filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now + start * td1s, 10 * n * td1s - start * td1s) for start in starts
+    ]
+    # Each step of the scan reads the source event, so this bounds the steps
+    assert reads <= 20 * n
+
+
 def test_filter_period_intersect_zero_duration():
     """Zero-duration events within a filter event are kept, boundaries included."""
     now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
