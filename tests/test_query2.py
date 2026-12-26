@@ -517,6 +517,23 @@ def test_query2_tag_requires_string_names():
     assert query("asd", ok_query, starttime, endtime, ds) == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    ['"Programming"', '[["Work"]]', '["Work", 1]'],
+)
+def test_query2_categorize_requires_list_of_string_names(name):
+    """A category name that isn't a list of strings is a query error, like in
+    aw-server-rust, instead of a string being split into characters (#232)"""
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    example_query = f"""
+        events = [];
+        RETURN = categorize(events, [[{name}, {{"type": "regex", "regex": "Code"}}]]);
+    """
+    with pytest.raises(QueryFunctionException, match="list of strings"):
+        query("asd", example_query, starttime, endtime, mock_ds)
+
+
 @pytest.mark.parametrize("datastore", param_datastore_objects())
 def test_query2_categorize_invalid_regex_does_not_crash(datastore):
     # The reported failure (#1340) is at the query entrypoint: a malformed

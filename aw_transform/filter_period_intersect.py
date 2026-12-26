@@ -1,5 +1,5 @@
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import List, Iterable, Tuple
 
 from aw_core import Event
@@ -26,14 +26,18 @@ def _replace_event_period(event: Event, period: Timeslot) -> Event:
     )
 
 
-def _intersecting_eventpairs(
+def _intersecting_bounds(
     events1: List[Event], events2: List[Event]
-) -> Iterable[Tuple[Event, Event, Timeslot]]:
-    """A generator that yields each overlapping pair of events from two eventlists along with a Timeslot of the intersection"""
-    events1.sort(key=lambda e: e.timestamp)
-    events2.sort(key=lambda e: e.timestamp)
+) -> Iterable[Tuple[Event, Event, "datetime", "datetime"]]:
+    """Yield `(e1, e2, start, end)` for each overlapping pair without allocating Timeslots."""
+    events1.sort(key=lambda e: e["timestamp"])
+    events2.sort(key=lambda e: e["timestamp"])
     e1_i = 0
     e2_i = 0
+    n1 = len(events1)
+    n2 = len(events2)
+    # Precompute (start, end) tuples once for events2 to avoid repeated timedelta additions
+    e2_bounds = [(e["timestamp"], e["timestamp"] + e["duration"]) for e in events2]
     # First event in events2 that can still intersect events1[e1_i] or a later
     # event. events1 may overlap itself, so a later event can start inside an
     # events2 period that an earlier, longer event was walked past: each event
@@ -42,43 +46,49 @@ def _intersecting_eventpairs(
     # Start of the part of events1[e1_i] that has not been yielded yet, so that
     # overlapping events in events2 don't yield the same time twice.
     yielded_until = None
-    while e1_i < len(events1) and window_start < len(events2):
-        if e2_i == len(events2):
+    while e1_i < n1 and window_start < n2:
+        if e2_i == n2:
             # No events2 left for this event, but the next one can start earlier
             e1_i += 1
             e2_i = window_start
             yielded_until = None
             continue
         e1 = events1[e1_i]
-        e2 = events2[e2_i]
-        e1_p = _get_event_period(e1)
-        if yielded_until is not None and yielded_until > e1_p.start:
-            e1_p = Timeslot(yielded_until, e1_p.end)
-        e2_p = _get_event_period(e2)
+        e1_orig_start = e1["timestamp"]
+        e1_end = e1_orig_start + e1["duration"]
+        e1_start = (
+            yielded_until
+            if yielded_until is not None and yielded_until > e1_orig_start
+            else e1_orig_start
+        )
+        e2_start, e2_end = e2_bounds[e2_i]
 
-        ip = e1_p.intersection(e2_p)
-        if ip:
-            # If events intersected, yield events
-            yield (e1, e2, ip)
-            if e1_p.end <= e2_p.end:
+        # Equivalent to Timeslot(e1_start, e1_end).intersection(Timeslot(e2_start, e2_end))
+        inter_start = e1_start if e1_start >= e2_start else e2_start
+        inter_end = e1_end if e1_end <= e2_end else e2_end
+        if inter_start < inter_end or (
+            inter_start == inter_end and (e1_start == e1_end or e2_start == e2_end)
+        ):
+            yield (e1, events2[e2_i], inter_start, inter_end)
+            if e1_end <= e2_end:
                 e1_i += 1
                 e2_i = window_start
                 yielded_until = None
             else:
                 e2_i += 1
-                yielded_until = ip.end
+                yielded_until = inter_end
         else:
             # No intersection, check if event is before/after filterevent
-            if e1_p.end <= e2_p.start:
+            if e1_end <= e2_start:
                 # Event ended before filter event started
                 e1_i += 1
                 e2_i = window_start
                 yielded_until = None
-            elif e2_p.end <= e1_p.start:
+            elif e2_end <= e1_start:
                 # Event started after filter event ended. events1 is sorted by
                 # start, so an events2 period ending before this event starts
                 # can't intersect any later event either.
-                if e2_i == window_start and e2_p.end < e1.timestamp:
+                if e2_i == window_start and e2_end < e1_orig_start:
                     window_start += 1
                 e2_i += 1
             else:
@@ -86,6 +96,14 @@ def _intersecting_eventpairs(
                 e1_i += 1
                 e2_i = window_start
                 yielded_until = None
+
+
+def _intersecting_eventpairs(
+    events1: List[Event], events2: List[Event]
+) -> Iterable[Tuple[Event, Event, Timeslot]]:
+    """A generator that yields each overlapping pair of events from two eventlists along with a Timeslot of the intersection"""
+    for e1, e2, start, end in _intersecting_bounds(events1, events2):
+        yield (e1, e2, Timeslot(start, end))
 
 
 def filter_period_intersect(
@@ -114,8 +132,10 @@ def filter_period_intersect(
     # A negative-duration event covers no time; passed through, it would
     # subtract time from any sum over the result. Drop it, as flood does.
     zero = timedelta(0)
-    events = sorted(e for e in events if e.duration >= zero)
-    filterevents = sorted(e for e in filterevents if e.duration >= zero)
+    events = sorted((e for e in events if e.duration >= zero), key=lambda e: e["timestamp"])
+    filterevents = sorted(
+        (e for e in filterevents if e.duration >= zero), key=lambda e: e["timestamp"]
+    )
 
     # A positive-duration filter contained in an earlier one adds no coverage.
     # Drop it once, rather than rescanning it for every overlapping source event.
@@ -123,8 +143,9 @@ def filter_period_intersect(
     irredundant_filters = []
     covered_until = None
     for event in filterevents:
-        end = event.timestamp + event.duration
-        if event.duration == zero:
+        dur = event["duration"]
+        end = event["timestamp"] + dur
+        if dur == zero:
             irredundant_filters.append(event)
         elif covered_until is None or end > covered_until:
             irredundant_filters.append(event)
@@ -132,13 +153,17 @@ def filter_period_intersect(
     filterevents = irredundant_filters
 
     # Parts of overlapping events are yielded per event; put them back in time order
-    return sorted(
-        (
-            _replace_event_period(e1, ip)
-            for (e1, _, ip) in _intersecting_eventpairs(events, filterevents)
-        ),
-        key=lambda e: e.timestamp,
-    )
+    result = [
+        Event._from_trusted(
+            e1.id,
+            start,
+            end - start,
+            dict(e1.data),
+        )
+        for (e1, _, start, end) in _intersecting_bounds(events, filterevents)
+    ]
+    result.sort(key=lambda e: e["timestamp"])
+    return result
 
 
 def period_union(events1: List[Event], events2: List[Event]) -> List[Event]:
