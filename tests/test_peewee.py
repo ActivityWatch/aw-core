@@ -52,8 +52,7 @@ def test_query_plan_uses_composite_index():
 
     queries = [
         # replace_last/_get_last
-        "SELECT * FROM eventmodel WHERE bucket_id = 1"
-        " ORDER BY timestamp DESC LIMIT 1",
+        "SELECT * FROM eventmodel WHERE bucket_id = 1 ORDER BY timestamp DESC LIMIT 1",
         # get_events with a time range
         "SELECT * FROM eventmodel WHERE bucket_id = 1"
         " AND timestamp >= '2026-01-01' AND timestamp <= '2026-01-02'"

@@ -306,7 +306,13 @@ def test_flood_negative_duration_events_are_dropped():
     ]
 
     # A lone negative-duration event must not survive either.
-    assert flood([Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})], pulsetime=5) == []
+    assert (
+        flood(
+            [Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})],
+            pulsetime=5,
+        )
+        == []
+    )
 
 
 def test_flood_preserves_standalone_zero_duration_bridge():
