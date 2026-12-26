@@ -40,6 +40,20 @@ def test_simplify_string_leaves_events_without_the_key():
     assert simplified[1].data == {"app": "Firefox"}
 
 
+@pytest.mark.parametrize("value", [None, 5, True, ["(2) a"], {"a": "(2) a"}])
+def test_simplify_string_leaves_non_string_values(value):
+    """One event with e.g. a null title doesn't fail the whole query."""
+    events = [
+        Event(data={"app": "Firefox", "title": value}),
+        Event(data={"app": "Firefox", "title": "(2) Facebook"}),
+    ]
+
+    simplified = simplify_string(events, "title")
+
+    assert simplified[0].data == {"app": "Firefox", "title": value}
+    assert simplified[1].data == {"app": "Firefox", "title": "Facebook"}
+
+
 def test_simplify_string():
     events = [
         Event(data={"label": "(99) Facebook"}),
