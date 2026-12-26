@@ -1,3 +1,4 @@
+import os
 import shutil
 from configparser import ConfigParser
 from pathlib import Path
@@ -131,6 +132,26 @@ def test_write_protected_file_is_left_alone():
         assert config_file().read_text() == old
     finally:
         config_file().chmod(0o644)
+
+
+def test_file_of_another_owner_is_left_alone(monkeypatch):
+    old = "[section]\n#somevalue = 600\n"
+    config_file().write_text(old)
+    real_stat = os.stat
+
+    def stat_with_other_owner(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        if str(path).endswith(".tmp"):
+            fields = list(result)
+            fields[4] += 1  # st_uid
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr("aw_core.config.os.stat", stat_with_other_owner)
+    load_config_toml(appname, default_config_str)
+    monkeypatch.undo()
+    assert config_file().read_text() == old
+    assert [f.name for f in Path(config_dir).iterdir()] == [f"{appname}.toml"]
 
 
 def test_setting_saved_while_loading_is_kept(monkeypatch):

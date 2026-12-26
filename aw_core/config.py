@@ -1,6 +1,8 @@
 import logging
 import os
 import shutil
+import stat
+import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from typing import Union
@@ -62,12 +64,18 @@ def _add_how_to_change(path: str, config: str) -> None:
     # Replace the file in one step: several modules load aw-client.toml at once,
     # and none may find it half-written. realpath() keeps a symlink a symlink.
     path = os.path.realpath(path)
-    if not os.access(path, os.W_OK):
-        return
-    tmp_path = f"{path}.{os.getpid()}.tmp"
+    tmp_path = None
     try:
-        with open(tmp_path, "w") as f:
+        old = os.stat(path)
+        # Not os.access(): it lets root write to every file
+        if not old.st_mode & stat.S_IWUSR:
+            return
+        fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+        with open(fd, "w") as f:
             f.write(_HOW_TO_CHANGE + config)
+        new = os.stat(tmp_path)
+        if (new.st_uid, new.st_gid) != (old.st_uid, old.st_gid):
+            return  # e.g. run with sudo: the user could no longer save the file
         shutil.copymode(path, tmp_path)
         with open(path) as f:
             unchanged = f.read() == config
@@ -77,8 +85,9 @@ def _add_how_to_change(path: str, config: str) -> None:
         # The settings are loaded already, so this is no problem
         logger.debug(f"Could not add the explanation to {path}: {e}")
     finally:
-        with suppress(OSError):
-            os.remove(tmp_path)
+        if tmp_path:
+            with suppress(OSError):
+                os.remove(tmp_path)
 
 
 def load_config_toml(
