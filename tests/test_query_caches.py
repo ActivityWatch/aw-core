@@ -249,3 +249,35 @@ def test_non_json_classes_fall_back_uncached():
     )
     assert key is None and len(compiled) == 1
     assert len(classify._compiled_rules_cache) == 0
+
+
+def test_memo_holds_more_than_50k_distinct_events(monkeypatch):
+    """A repeat query over 60k distinct titles is served from the memo.
+
+    With the old 50k LRU every entry was evicted before its next use, so the
+    repeat query matched every event against the rules again. Results must
+    be the same as without any memo.
+    """
+    t = iso8601.parse_date("2026-01-01")
+    datas = [{"app": "a", "title": f"t{i}"} for i in range(60_000)]
+
+    def fresh():
+        return [Event(timestamp=t, duration=1, data=dict(d)) for d in datas]
+
+    classes = [[["Even"], {"type": "regex", "regex": r"[02468]$"}]]
+    expected = [e.data["$category"] for e in _uncached(fresh(), classes)]
+    rules_key, compiled = compile_rules(classes)
+    first = categorize(fresh(), compiled, rules_key=rules_key)
+    assert [e.data["$category"] for e in first] == expected
+
+    calls = []
+    real = classify._matching
+    monkeypatch.setattr(
+        classify, "_matching", lambda *a, **kw: calls.append(1) or real(*a, **kw)
+    )
+    second = categorize(fresh(), compiled, rules_key=rules_key)
+    assert [e.data["$category"] for e in second] == expected
+    assert calls == []
+    # Entries are weighed in bytes, so the memo's memory is bounded.
+    memo = classify._category_memo
+    assert memo.weight > len(memo) * classify._MEMO_ENTRY_OVERHEAD
