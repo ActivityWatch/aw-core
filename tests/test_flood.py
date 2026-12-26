@@ -120,6 +120,19 @@ def test_flood_negative_gap_differing_data():
     assert flooded == [events[1]]
 
 
+def test_flood_overlap_does_not_warn(caplog):
+    """Overlaps are resolved, and a stored one is met again by every query."""
+    events = [
+        Event(timestamp=now, duration=5, data={"a": 0}),
+        Event(timestamp=now, duration=100, data={"a": 0}),
+        Event(timestamp=now + 50 * td1s, duration=100, data={"b": 1}),
+    ]
+    with caplog.at_level("DEBUG", logger="aw_transform.flood"):
+        flooded = flood(events)
+    assert [e.duration for e in flooded] == [50 * td1s, 100 * td1s]
+    assert [r.levelname for r in caplog.records] == ["DEBUG", "DEBUG"]
+
+
 def test_flood_zero_duration_chain_does_not_leave_overlaps():
     events = [
         Event(timestamp=now, duration=0, data={"title": "first"}),
@@ -329,7 +342,7 @@ def test_flood_preserves_standalone_zero_duration_bridge():
     assert sum((e.duration for e in flood(events)), timedelta()) == 11 * td1s
 
 
-def test_flood_zero_marker_after_later_wins_event_still_bridges():
+def test_flood_zero_marker_in_the_rest_of_an_outer_event_is_skipped():
     events = [
         Event(timestamp=now, duration=10, data={"app": "a"}),
         Event(timestamp=now + 5 * td1s, duration=1, data={"app": "nested"}),
@@ -338,9 +351,9 @@ def test_flood_zero_marker_after_later_wins_event_still_bridges():
     ]
     assert flood(events) == [
         Event(timestamp=now, duration=5, data={"app": "a"}),
-        Event(timestamp=now + 5 * td1s, duration=2, data={"app": "nested"}),
-        Event(timestamp=now + 7 * td1s, duration=3, data={"app": "marker"}),
-        Event(timestamp=now + 10 * td1s, duration=3, data={"app": "b"}),
+        Event(timestamp=now + 5 * td1s, duration=1, data={"app": "nested"}),
+        Event(timestamp=now + 6 * td1s, duration=5, data={"app": "a"}),
+        Event(timestamp=now + 11 * td1s, duration=2, data={"app": "b"}),
     ]
 
 
@@ -369,6 +382,110 @@ def test_flood_zero_marker_inside_merged_equal_data_span_is_skipped():
     without_marker = flood([events[0], events[1], events[3]])
     assert flood(events) == without_marker
     assert sum((e.duration for e in flood(events)), timedelta()) == 13 * td1s
+
+
+def test_flood_preserves_outer_tail_after_nested_differing_event():
+    # Regression test for ActivityWatch/aw-core#230
+    events = [
+        Event(timestamp=now, duration=600, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+    ]
+    flooded = flood(events)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=400, data={"url": "a"}),
+    ]
+    assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
+    assert flood(flooded) == flooded
+
+
+def test_flood_preserves_outer_tail_across_multiple_and_doubly_nested_events():
+    events = [
+        Event(timestamp=now, duration=600, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=300, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=50, data={"url": "c"}),
+    ]
+    flooded = flood(events)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"url": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"url": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=50, data={"url": "c"}),
+        Event(timestamp=now + 250 * td1s, duration=150, data={"url": "b"}),
+        Event(timestamp=now + 400 * td1s, duration=200, data={"url": "a"}),
+    ]
+    assert sum((e.duration for e in flooded), timedelta()) == 600 * td1s
+
+
+def test_flood_fills_gap_after_resumed_outer_tail_and_is_idempotent():
+    # a's tail resumes at 200 and must bridge the 3s gap to d (pulsetime=5);
+    # the (b, d) neighbour pair alone is 403s apart and never fills it.
+    events = [
+        Event(timestamp=now, duration=600, data={"a": 0}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"b": 1}),
+        Event(timestamp=now + 603 * td1s, duration=1, data={"d": 2}),
+    ]
+
+    flooded = flood(events, pulsetime=5)
+
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"a": 0}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"b": 1}),
+        Event(timestamp=now + 200 * td1s, duration=401.5, data={"a": 0}),
+        Event(timestamp=now + 601.5 * td1s, duration=2.5, data={"d": 2}),
+    ]
+    assert flood(flooded, pulsetime=5) == flooded
+
+
+def test_flood_nested_event_with_fractional_millisecond_boundary():
+    start = now.replace(microsecond=0)
+    events = [
+        Event(timestamp=start, duration=10, data={"a": 0}),
+        Event(timestamp=start + td1s, duration=1.0005, data={"b": 1}),
+    ]
+
+    flooded = flood(events)
+
+    # No overlap between emitted pieces and the outer end is preserved.
+    assert len(flooded) == 3
+    for prev, nxt in zip(flooded, flooded[1:]):
+        assert prev.timestamp + prev.duration == nxt.timestamp
+    assert flooded[-1].timestamp + flooded[-1].duration == start + 10 * td1s
+    assert flood(flooded) == flooded
+
+
+def test_flood_nested_event_keeps_input_events_unmodified_and_ids():
+    outer = Event(id=7, timestamp=now, duration=10, data={"a": 0})
+    inner = Event(id=8, timestamp=now + 2 * td1s, duration=2, data={"b": 1})
+    outer_ts = outer.timestamp
+
+    flooded = flood([outer, inner])
+
+    assert [e.id for e in flooded] == [7, 8, 7]
+    assert outer.duration == timedelta(seconds=10)
+    assert outer.timestamp == outer_ts
+
+
+def test_flood_without_nested_events_runs_a_single_pass(monkeypatch):
+    # Filling a gap can leave neighbours that overlap by less than a
+    # millisecond. That must not send every query down the slow path.
+    import sys
+
+    # aw_transform.flood is the function; the module lives in sys.modules.
+    flood_module = sys.modules[flood.__module__]
+
+    def unexpected(events):
+        raise AssertionError("nothing is nested")
+
+    monkeypatch.setattr(flood_module, "_split_around_nested", unexpected)
+    events = [
+        Event(timestamp=now + i * 10 * td1s, duration=8.999, data={"a": i})
+        for i in range(4)
+    ]
+    # A partial overlap has no tail to keep either.
+    events.append(Event(timestamp=now + 35 * td1s, duration=10, data={"b": 1}))
+
+    assert len(flood_module.flood(events)) == 5
 
 
 def test_flood_mixed_stream_preserves_ids_and_isolates_data():
