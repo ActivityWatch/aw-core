@@ -2,12 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Event as ThreadEvent
 
 import pytest
 from aw_core.models import Event
 from aw_datastore import Datastore
 from aw_datastore.storages import PeeweeStorage
+from aw_datastore.storages import peewee as peewee_storage
 from aw_datastore.storages.peewee import EventModel
 
 UTC = timezone.utc
@@ -201,63 +201,56 @@ def test_bound_covers_write_racing_a_cold_read(bucket):
     # filled the cache from the older database maximum must still honor it.
     storage = bucket.ds.storage_strategy
     bucket.insert(Event(timestamp=BASE, duration=timedelta(minutes=1)))
-    storage._forget_duration_bound(bucket.bucket_id)
+    storage._forget_max_duration(bucket.bucket_id)
     storage._raise_max_duration(bucket.bucket_id, 48 * 3600)
-    assert storage._bucket_max_duration(bucket.bucket_id) >= 48 * 3600
+    assert storage._earliest_overlapping(bucket.bucket_id, BASE) < BASE - timedelta(
+        hours=48
+    )
 
 
-@pytest.mark.parametrize("read", ["get", "get_eventcount"])
-@pytest.mark.parametrize("write", ["insert", "insert_many", "replace", "replace_last"])
-def test_write_between_range_construction_and_execution(
-    bucket, monkeypatch, read, write
-):
+def test_read_does_not_block_writes(bucket, monkeypatch):
+    # A heartbeat must not wait until a slow query has read everything.
     storage = bucket.ds.storage_strategy
-    short = bucket.insert(Event(timestamp=BASE, duration=60))
-    bounds = (BASE + timedelta(hours=36), BASE + timedelta(hours=37))
-    assert bucket.get_eventcount(*bounds) == 0  # Warm the short lookback.
-    original_where_range = storage._where_range
-    writer_started = ThreadEvent()
-    writer_finished = ThreadEvent()
-    committed_before_execution = []
+    bucket.insert(Event(timestamp=BASE, duration=60, data={"n": 1}))
+    decode = peewee_storage._decode_event_data
+    written = []
 
-    def write_long_event():
+    def write():
         try:
-            writer_started.set()
-            event = Event(timestamp=BASE, duration=timedelta(hours=48))
-            if write == "insert_many":
-                bucket.insert([event])
-            elif write == "replace":
-                bucket.replace(short.id, event)
-            elif write == "replace_last":
-                bucket.replace_last(event)
-            else:
-                bucket.insert(event)
-            writer_finished.set()
+            bucket.insert(Event(timestamp=BASE, duration=timedelta(hours=48)))
         finally:
             storage.db.close()  # Peewee connections are thread-local.
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = []
+    def write_while_reading(*args):
+        if not written:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(write).result(timeout=5)
+            written.append(True)
+        return decode(*args)
 
-        def pause_after_range(*args, **kwargs):
-            query = original_where_range(*args, **kwargs)
-            pending.append(executor.submit(write_long_event))
-            assert writer_started.wait(5)
-            # A serialized read may finish before the writer. Otherwise its
-            # predicate must include the write committed before SQL execution.
-            committed_before_execution.append(writer_finished.wait(0.2))
-            return query
+    monkeypatch.setattr(peewee_storage, "_decode_event_data", write_while_reading)
+    assert len(bucket.get(starttime=BASE, endtime=BASE + timedelta(hours=1))) == 1
+    assert written
+    assert bucket.get_eventcount(starttime=BASE + timedelta(hours=36)) == 1
 
-        monkeypatch.setattr(storage, "_where_range", pause_after_range)
-        if read == "get":
-            result = len(bucket.get(starttime=bounds[0], endtime=bounds[1]))
-        else:
-            result = bucket.get_eventcount(*bounds)
-        pending[0].result(timeout=5)
-    assert result == int(committed_before_execution[0])
-    monkeypatch.setattr(storage, "_where_range", original_where_range)
-    assert bucket.get_eventcount(*bounds) == 1
-    assert len(bucket.get(starttime=bounds[0], endtime=bounds[1])) == 1
+
+def test_parallel_writers_keep_the_longest_duration(bucket):
+    storage = bucket.ds.storage_strategy
+    hours = list(range(25, 425))
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(
+            executor.map(
+                lambda h: storage._raise_max_duration(bucket.bucket_id, h * 3600.0),
+                hours,
+            )
+        )
+    assert storage._duration_floor[bucket.bucket_id] == max(hours) * 3600
+
+
+def test_lookback_before_the_first_representable_time(bucket):
+    bucket.insert(Event(timestamp=BASE, duration=timedelta(days=900000)))
+    assert bucket.get_eventcount(starttime=BASE + timedelta(days=1)) == 1
+    assert len(bucket.get(starttime=BASE + timedelta(days=1))) == 1
 
 
 def test_failed_batch_keeps_raised_bound(bucket, monkeypatch):
@@ -283,4 +276,6 @@ def test_failed_batch_keeps_raised_bound(bucket, monkeypatch):
     # The bound stays raised, which only widens later scans.
     assert bucket.get_eventcount() == 1
     storage = bucket.ds.storage_strategy
-    assert storage._bucket_max_duration(bucket.bucket_id) >= 48 * 3600
+    assert storage._earliest_overlapping(bucket.bucket_id, BASE) < BASE - timedelta(
+        hours=48
+    )

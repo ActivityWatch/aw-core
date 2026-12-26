@@ -291,6 +291,24 @@ def test_flood_does_not_mutate_input():
     assert events[0].data["app"] == "a"
 
 
+def test_flood_negative_duration_events_are_dropped():
+    """Ported from aw-server-rust's test_flood_negative_duration_does_not_bridge_gap."""
+    events = [
+        Event(timestamp=now, duration=1, data={"app": "a"}),
+        Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"}),
+        Event(timestamp=now + 7 * td1s, duration=1, data={"app": "b"}),
+    ]
+    flooded = flood(events, pulsetime=5)
+
+    assert flooded == [
+        Event(timestamp=now, duration=1, data={"app": "a"}),
+        Event(timestamp=now + 7 * td1s, duration=1, data={"app": "b"}),
+    ]
+
+    # A lone negative-duration event must not survive either.
+    assert flood([Event(timestamp=now + 3 * td1s, duration=-1, data={"app": "invalid"})], pulsetime=5) == []
+
+
 def test_flood_preserves_standalone_zero_duration_bridge():
     events = [
         Event(timestamp=now, duration=1, data={"app": "a"}),
