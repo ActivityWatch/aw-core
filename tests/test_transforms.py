@@ -827,6 +827,58 @@ def test_url_parse_event_like_url_standard():
     assert split_url_events([e])[0].data["$options"] == "old"
 
 
+def test_url_parse_repeated_events():
+    """Splitting a URL once per call gives every event its own, complete fields"""
+    urls = [
+        "https://www.example.com/a b?q='x'",
+        "https://bücher.example/ä?ö",
+        "https://xn--a/invalid",
+        "http://exa\x01mple.com/",
+        "http://a.com/\ud800",  # a lone surrogate can't be encoded
+        "about:blank",
+        "not a url",
+        5,
+    ]
+    now = datetime.now(timezone.utc)
+    events = [
+        Event(data={"url": u, "n": n}, timestamp=now) for n in (1, 2) for u in urls
+    ]
+    result = split_url_events(events)
+    assert [e.data for e in result] == [
+        {**_split(u), "n": n} for n in (1, 2) for u in urls
+    ]
+    assert "$domain" in result[0].data and "$domain" not in result[2].data
+    # The events don't share state
+    result[0].data["$domain"] = "changed"
+    assert result[len(urls)].data["$domain"] == "example.com"
+
+
+def test_url_percent_encode_sets():
+    """Every ASCII character, and some beyond, against the URL Standard's sets"""
+    # No "/\\" (separators), "?#" (end the path) or stripped "\t\n\r"
+    chars = [chr(c) for c in range(0x100)] + ["\u20ac", "\U0001f600", "\uffff"]
+    chars = [c for c in chars if c not in "/\\?#\t\n\r"]
+
+    def encode(char, also):
+        if 0x20 < ord(char) < 0x7F and char not in also:
+            return char
+        return "".join(f"%{b:02X}" for b in char.encode("utf-8"))
+
+    for char in chars:
+        text = f"a{char}{char}b"
+        special = _split(f"https://x.org/{text}?{text}")
+        assert special["$path"] == "/a" + encode(char, '"<>`{}') * 2 + "b"
+        assert special["$params"] == "a" + encode(char, "\"<>'") * 2 + "b"
+        other = _split(f"app://x/{text}?{text}")
+        assert other["$path"] == special["$path"]
+        assert other["$params"] == "a" + encode(char, '"<>') * 2 + "b"
+        opaque = _split(f"mailto:{text}")
+        assert (
+            opaque["$path"]
+            == "a" + (char if char == " " else encode(char, "")) * 2 + "b"
+        )
+
+
 def test_union():
     now = datetime.now(timezone.utc)
 
