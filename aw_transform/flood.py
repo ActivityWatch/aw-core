@@ -7,6 +7,19 @@ from aw_core.models import Event
 
 logger = logging.getLogger(__name__)
 
+# What a pass works on: [timestamp, duration, data, id]. Plain lists, because
+# reading and setting an Event's properties a few million times is slow.
+_Record = list
+
+
+def _floor_ms(ts: datetime) -> datetime:
+    """Round down to milliseconds, as Event does with every timestamp.
+
+    It has to happen before overlaps are removed: rounding a start afterwards
+    moves it back into the event before it.
+    """
+    return ts.replace(microsecond=ts.microsecond // 1000 * 1000)
+
 
 def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     """Fill short gaps between events and merge nearby equal-data events.
@@ -27,182 +40,193 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     See https://github.com/ActivityWatch/activitywatch/issues/124 for the data
     collection uncertainty that flooding is intended to handle.
     """
-    flooded, split = _flood_pass(events, pulsetime)
+    # Unpack Event properties once. Transforms that skip the constructor can hand
+    # over finer starts than Event keeps, so round those here.
+    records: List[_Record] = [
+        [_floor_ms(e.timestamp), e.duration, e.data, e.id] for e in events
+    ]
+    records, split = _flood_pass(records, pulsetime)
     if split:
         # The rest of an outer event was never compared with its new neighbours,
         # so there may be gaps left to fill. Nothing overlaps any more, so one
         # more pass is enough.
-        flooded, _ = _flood_pass(flooded, pulsetime)
-    return flooded
+        records, _ = _flood_pass(records, pulsetime)
+
+    # flood only reassigns timestamp/duration (never mutates data in place), so
+    # copy one level deep instead of deep-copying the whole list; deepcopy was a
+    # measurable share of the year-long Activity query
+    # (ActivityWatch/activitywatch#1545).
+    return [
+        Event._from_trusted(rec[3], rec[0], rec[1], dict(rec[2])) for rec in records
+    ]
 
 
-def _flood_pass(events: List[Event], pulsetime: float) -> Tuple[List[Event], bool]:
+def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bool]:
     """Fill the gaps between neighbours, then resolve overlaps.
 
-    Also returns whether an event had to be split around a nested one.
+    Also returns whether an event had to be split around a nested one. Changes
+    the records it is given.
     """
     # Originally written in aw-research: https://github.com/ActivityWatch/aw-analysis/blob/7da1f2cd8552f866f643501de633d74cdecab168/aw_analysis/flood.py
     # NOTE: This algorithm has a lot of smaller details that need to be
     #       carefully considered by anyone wishing to edit it, see:
     #        - https://github.com/ActivityWatch/aw-core/pull/73
 
-    # flood only reassigns timestamp/duration (never mutates data in place), so
-    # copy one level deep instead of deep-copying the whole list; deepcopy was a
-    # measurable share of the year-long Activity query
-    # (ActivityWatch/activitywatch#1545).
-    events = [
-        Event._from_trusted(e.id, e.timestamp, e.duration, dict(e.data)) for e in events
-    ]
+    zero = timedelta(0)
+    pulsetime_td = timedelta(seconds=pulsetime)
+    # If negative gaps are smaller than this, prune them to become zero
+    negative_gap_trim_thres = timedelta(seconds=0.1)
+    neg_trim = -negative_gap_trim_thres
+
     # Sort by (timestamp, duration) so shorter same-timestamp events come first.
     # This matches aw-server-rust's sort_by_timestamp behavior and ensures
     # a well-defined processing order when events share the same timestamp.
-    events = sorted(events, key=lambda e: (e.timestamp, e.duration))
+    raw.sort(key=lambda r: (r[0], r[1]))
+
     # Skip zero markers inside time that an earlier event covers. An outer event
     # comes back once a nested one has ended, so its whole span counts.
     # Standalone and endpoint markers can bridge short gaps.
-    visible_events: List[Event] = []
+    visible: List[_Record] = []
     covered_until: Optional[datetime] = None
-    for event in events:
+    for rec in raw:
+        ts, dur = rec[0], rec[1]
         # Negative durations are invalid (they can still be inserted, since
         # Event's duration setter has no sign check). Rust drops them before
         # the pairwise pass (aw-transform/src/flood.rs); do the same here, or
         # the midpoint rule below would rewrite them into positive coverage.
-        if event.duration < timedelta(0):
+        if dur < zero:
             continue
-        event_end = event.timestamp + event.duration
+        event_end = ts + dur
         if covered_until is not None:
-            if event.duration == timedelta(0) and event.timestamp < covered_until:
+            if dur == zero and ts < covered_until:
                 continue
-            event_end = max(covered_until, event_end)
+            if covered_until > event_end:
+                event_end = covered_until
         covered_until = event_end
-        visible_events.append(event)
-    events = visible_events
-
-    # If negative gaps are smaller than this, prune them to become zero
-    negative_gap_trim_thres = timedelta(seconds=0.1)
+        visible.append(rec)
 
     # Overlaps are logged at debug level: they are resolved here, and a stored one
     # comes back in every query that covers it, so a warning floods the log.
     logged_negative_gap_safe = False
     logged_negative_gap_unsafe = False
 
-    for e1, e2 in zip(events[:-1], events[1:]):
-        gap = e2.timestamp - (e1.timestamp + e1.duration)
+    n_vis = len(visible)
+    for i in range(n_vis - 1):
+        e1 = visible[i]
+        e2 = visible[i + 1]
+        e1_ts, e1_dur, e1_data = e1[0], e1[1], e1[2]
+        e2_ts, e2_dur, e2_data = e2[0], e2[1], e2[2]
+        e1_end = e1_ts + e1_dur
+        gap = e2_ts - e1_end
 
         # Sanity check in case events overlap
-        if gap < timedelta(0) and e1.data == e2.data:
+        if gap < zero and e1_data == e2_data:
             # Events with negative gap but same data can safely be merged
-            start = min(e1.timestamp, e2.timestamp)
-            end = max(e1.timestamp + e1.duration, e2.timestamp + e2.duration)
-            e1.timestamp, e1.duration = start, (end - start)
-            e2.timestamp, e2.duration = end, timedelta(0)
+            start = e1_ts if e1_ts <= e2_ts else e2_ts
+            e2_end = e2_ts + e2_dur
+            end = e1_end if e1_end >= e2_end else e2_end
+            e1[0] = start
+            e1[1] = end - start
+            e2[0] = _floor_ms(end)
+            e2[1] = zero
             if not logged_negative_gap_safe:
                 logger.debug(
                     f"Gap was of negative duration but could be safely merged ({gap.total_seconds()}s). This message will only show once per batch."
                 )
                 logged_negative_gap_safe = True
-        elif gap < -negative_gap_trim_thres and not logged_negative_gap_unsafe:
-            # Events with negative gap but differing data cannot be merged safely,
-            # the normalization below resolves them.
+        elif gap < neg_trim and not logged_negative_gap_unsafe:
+            # Events with negative gap but differing data cannot be merged safely
             logger.debug(
                 f"Gap was of negative duration and could NOT be safely merged ({gap.total_seconds()}s). This message will only show once per batch."
             )
             logged_negative_gap_unsafe = True
-            # logger.warning("Event 1 (id {}): {} {}".format(e1.id, e1.timestamp, e1.duration))
-            # logger.warning("Event 2 (id {}): {} {}".format(e2.id, e2.timestamp, e2.duration))
-        elif -negative_gap_trim_thres < gap <= timedelta(seconds=pulsetime):
-            e2_end = e2.timestamp + e2.duration
+        elif neg_trim < gap <= pulsetime_td:
+            e2_end = e2_ts + e2_dur
 
-            if e1.data == e2.data:
+            if e1_data == e2_data:
                 # Preserve the longer neighbour's extent while merging across
                 # the gap, matching the existing semantics for equal data.
-                if e1.duration >= e2.duration:
-                    e1.duration = e2_end - e1.timestamp
-                    e2.timestamp = e2_end
-                    e2.duration = timedelta(0)
+                if e1_dur >= e2_dur:
+                    e1[1] = e2_end - e1_ts
+                    e2[0] = _floor_ms(e2_end)
+                    e2[1] = zero
                 else:
-                    e2.timestamp = e1.timestamp
-                    e2.duration = e2_end - e2.timestamp
-                    e1.duration = timedelta(0)
+                    e2[0] = e1_ts
+                    e2[1] = e2_end - e1_ts
+                    e1[1] = zero
             else:
                 # The gap is an interval of uncertainty: without evidence that
                 # either neighbour owns more of it, split it at the midpoint.
-                midpoint = e1.timestamp + e1.duration + gap / 2
-                e1.duration = midpoint - e1.timestamp
-                e2.timestamp = midpoint
-                e2.duration = e2_end - midpoint
+                midpoint = e1_end + gap / 2
+                e1[1] = midpoint - e1_ts
+                e2[0] = _floor_ms(midpoint)
+                e2[1] = e2_end - midpoint
 
-    events = [e for e in events if e.duration > timedelta(0)]
-    if _has_nested_event(events):
-        return _split_around_nested(events), True
+    visible = [rec for rec in visible if rec[1] > zero]
+    if _has_nested_event(visible):
+        return _split_around_nested(visible), True
 
     # Pairwise flooding can mutate an event after its previous pair has already
     # been processed. Normalize the final stream so downstream consumers never
     # double-count overlapping time, and adjacent equal-data events are merged.
     # For differing data, the later event wins.
-    #
-    # Touching (not only overlapping) equal-data events are merged since the
-    # pairwise pass leaves a merged-away event as a zero-duration placeholder at
-    # the end of the merged event, so a chain of equal-data events can come out
-    # as adjacent pieces.
-    def _needs_merge(previous: Event, event: Event) -> bool:
-        previous_end = previous.timestamp + previous.duration
-        return previous_end > event.timestamp or (
-            previous_end == event.timestamp and previous.data == event.data
-        )
-
-    normalized: List[Event] = []
-    for event in events:
-        while normalized and _needs_merge(normalized[-1], event):
-            previous = normalized[-1]
-
-            if previous.data == event.data:
-                end = max(
-                    previous.timestamp + previous.duration,
-                    event.timestamp + event.duration,
-                )
-                previous.duration = end - previous.timestamp
+    normalized: List[_Record] = []
+    for rec in visible:
+        ts, dur, data = rec[0], rec[1], rec[2]
+        while normalized:
+            prev = normalized[-1]
+            prev_ts, prev_dur, prev_data = prev[0], prev[1], prev[2]
+            prev_end = prev_ts + prev_dur
+            if not (prev_end > ts or (prev_end == ts and prev_data == data)):
+                normalized.append(rec)
                 break
 
-            previous.duration = event.timestamp - previous.timestamp
-            if previous.duration <= timedelta(0):
+            if prev_data == data:
+                ev_end = ts + dur
+                end = prev_end if prev_end >= ev_end else ev_end
+                prev[1] = end - prev_ts
+                break
+
+            new_prev_dur = ts - prev_ts
+            prev[1] = new_prev_dur
+            if new_prev_dur <= zero:
                 normalized.pop()
                 continue
 
-            normalized.append(event)
+            normalized.append(rec)
             break
         else:
-            normalized.append(event)
+            normalized.append(rec)
 
     return normalized, False
 
 
-def _has_nested_event(events: List[Event]) -> bool:
+def _has_nested_event(records: List[_Record]) -> bool:
     """Whether an event with differing data ends before an earlier one does.
 
     A difference below a millisecond doesn't count: timestamps are truncated to
     milliseconds and durations are not, so filled gaps leave such overlaps.
     """
     tolerance = timedelta(milliseconds=1)
-    outer: Optional[Event] = None
+    outer_data: Optional[dict] = None
     outer_end: Optional[datetime] = None
-    for event in events:
-        end = event.timestamp + event.duration
-        if outer is None or outer_end is None or end >= outer_end:
-            outer, outer_end = event, end
-        elif outer_end - end >= tolerance and outer.data != event.data:
+    for ts, dur, data, _ in records:
+        end = ts + dur
+        if outer_end is None or end >= outer_end:
+            outer_data, outer_end = data, end
+        elif outer_end - end >= tolerance and outer_data != data:
             return True
     return False
 
 
-def _split_around_nested(events: List[Event]) -> List[Event]:
+def _split_around_nested(records: List[_Record]) -> List[_Record]:
     """Resolve overlaps so that an outer event resumes after a nested one.
 
     At each point in time, the last event in the list that covers it wins.
     Touching pieces with equal data are joined.
     """
     spans = sorted(
-        ((e.timestamp, e.timestamp + e.duration, i) for i, e in enumerate(events)),
+        ((rec[0], rec[0] + rec[1], i) for i, rec in enumerate(records)),
         key=lambda span: (span[0], span[2]),
     )
     boundaries = sorted({t for start, end, _ in spans for t in (start, end)})
@@ -225,33 +249,27 @@ def _split_around_nested(events: List[Event]) -> List[Event]:
         winner = -active[0][0]
         if pieces and pieces[-1][1] == start:
             last_start, _, last = pieces[-1]
-            if last == winner or events[last].data == events[winner].data:
+            if last == winner or records[last][2] == records[winner][2]:
                 pieces[-1] = (last_start, end, last)
                 continue
         pieces.append((start, end, winner))
 
     # Event truncates timestamps to milliseconds, but not durations. Truncate a
     # boundary that two pieces share for both, so that they still touch.
-    result: List[Event] = []
+    result: List[_Record] = []
     for n, (start, end, i) in enumerate(pieces):
-        start = _truncate_ms(start)
+        start = _floor_ms(start)
         if n + 1 < len(pieces) and pieces[n + 1][0] == end:
-            end = _truncate_ms(end)
+            end = _floor_ms(end)
         if end <= start:
             continue
-        event = events[i]
+        data = records[i][2]
         if (
             result
-            and result[-1].timestamp + result[-1].duration == start
-            and result[-1].data == event.data
+            and result[-1][0] + result[-1][1] == start
+            and result[-1][2] == data
         ):
-            result[-1].duration = end - result[-1].timestamp
+            result[-1][1] = end - result[-1][0]
         else:
-            result.append(
-                Event._from_trusted(event.id, start, end - start, dict(event.data))
-            )
+            result.append([start, end - start, data, records[i][3]])
     return result
-
-
-def _truncate_ms(t: datetime) -> datetime:
-    return t.replace(microsecond=t.microsecond // 1000 * 1000)
