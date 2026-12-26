@@ -32,7 +32,8 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
 
     Overlapping equal-data events merge. For overlapping differing-data events,
     final normalization gives the later event precedence so the result never
-    double-counts time, and keeps what is left of the earlier one after it.
+    double-counts time, and keeps what is left of the earlier one after it. Time
+    that any event covers is never treated as a gap.
     Zero-duration markers inside an earlier event's half-open span are skipped
     before the pairwise pass so they cannot take its time or block a short gap.
     Standalone and endpoint markers remain eligible to bridge nearby events.
@@ -45,12 +46,7 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     records: List[_Record] = [
         [_floor_ms(e.timestamp), e.duration, e.data, e.id] for e in events
     ]
-    records, split = _flood_pass(records, pulsetime)
-    if split:
-        # The rest of an outer event was never compared with its new neighbours,
-        # so there may be gaps left to fill. Nothing overlaps any more, so one
-        # more pass is enough.
-        records, _ = _flood_pass(records, pulsetime)
+    records = _flood_pass(records, pulsetime)
 
     # flood only reassigns timestamp/duration (never mutates data in place), so
     # copy one level deep instead of deep-copying the whole list; deepcopy was a
@@ -61,12 +57,8 @@ def flood(events: List[Event], pulsetime: float = 5) -> List[Event]:
     ]
 
 
-def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bool]:
-    """Fill the gaps between neighbours, then resolve overlaps.
-
-    Also returns whether an event had to be split around a nested one. Changes
-    the records it is given.
-    """
+def _flood_pass(raw: List[_Record], pulsetime: float) -> List[_Record]:
+    """Resolve nested coverage before filling gaps, changing the given records."""
     # Originally written in aw-research: https://github.com/ActivityWatch/aw-analysis/blob/7da1f2cd8552f866f643501de633d74cdecab168/aw_analysis/flood.py
     # NOTE: This algorithm has a lot of smaller details that need to be
     #       carefully considered by anyone wishing to edit it, see:
@@ -86,7 +78,12 @@ def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bo
     # Skip zero markers inside time that an earlier event covers. An outer event
     # comes back once a nested one has ended, so its whole span counts.
     # Standalone and endpoint markers can bridge short gaps.
+    #
+    # Events that overlap directly or through others form a cluster. Split outer
+    # events around nested ones here, before any gap is filled: time that an outer
+    # event covers is not a gap, even if it lies between two nested events.
     visible: List[_Record] = []
+    cluster: List[_Record] = []
     covered_until: Optional[datetime] = None
     for rec in raw:
         ts, dur = rec[0], rec[1]
@@ -100,10 +97,14 @@ def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bo
         if covered_until is not None:
             if dur == zero and ts < covered_until:
                 continue
+            if ts >= covered_until:
+                visible.extend(_resolve_nested(cluster))
+                cluster = []
             if covered_until > event_end:
                 event_end = covered_until
         covered_until = event_end
-        visible.append(rec)
+        cluster.append(rec)
+    visible.extend(_resolve_nested(cluster))
 
     # Overlaps are logged at debug level: they are resolved here, and a stored one
     # comes back in every query that covers it, so a warning floods the log.
@@ -162,10 +163,6 @@ def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bo
                 e2[0] = _floor_ms(midpoint)
                 e2[1] = e2_end - midpoint
 
-    visible = [rec for rec in visible if rec[1] > zero]
-    if _has_nested_event(visible):
-        return _split_around_nested(visible), True
-
     # Pairwise flooding can mutate an event after its previous pair has already
     # been processed. Normalize the final stream so downstream consumers never
     # double-count overlapping time, and adjacent equal-data events are merged.
@@ -173,6 +170,8 @@ def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bo
     normalized: List[_Record] = []
     for rec in visible:
         ts, dur, data = rec[0], rec[1], rec[2]
+        if dur <= zero:
+            continue
         while normalized:
             prev = normalized[-1]
             prev_ts, prev_dur, prev_data = prev[0], prev[1], prev[2]
@@ -198,14 +197,21 @@ def _flood_pass(raw: List[_Record], pulsetime: float) -> Tuple[List[_Record], bo
         else:
             normalized.append(rec)
 
-    return normalized, False
+    return normalized
+
+
+def _resolve_nested(cluster: List[_Record]) -> List[_Record]:
+    """Split the outer events of a cluster, if it has any."""
+    if len(cluster) > 1 and _has_nested_event(cluster):
+        return _split_around_nested(cluster)
+    return cluster
 
 
 def _has_nested_event(records: List[_Record]) -> bool:
     """Whether an event with differing data ends before an earlier one does.
 
     A difference below a millisecond doesn't count: timestamps are truncated to
-    milliseconds and durations are not, so filled gaps leave such overlaps.
+    milliseconds and durations are not, so that much can be rounding.
     """
     tolerance = timedelta(milliseconds=1)
     outer_data: Optional[dict] = None
@@ -264,11 +270,7 @@ def _split_around_nested(records: List[_Record]) -> List[_Record]:
         if end <= start:
             continue
         data = records[i][2]
-        if (
-            result
-            and result[-1][0] + result[-1][1] == start
-            and result[-1][2] == data
-        ):
+        if result and result[-1][0] + result[-1][1] == start and result[-1][2] == data:
             result[-1][1] = end - result[-1][0]
         else:
             result.append([start, end - start, data, records[i][3]])

@@ -1,3 +1,4 @@
+import random
 from datetime import datetime, timedelta, timezone
 
 from aw_core.models import Event
@@ -160,8 +161,9 @@ def test_flood_normalization_preserves_non_overlapping_tail():
 
     assert flooded == [
         Event(timestamp=now, duration=5, data={"title": "first"}),
-        Event(timestamp=now + 5 * td1s, duration=4.5, data={"title": "second"}),
-        Event(timestamp=now + 9.5 * td1s, duration=3.5, data={"title": "third"}),
+        Event(timestamp=now + 5 * td1s, duration=2, data={"title": "second"}),
+        Event(timestamp=now + 7 * td1s, duration=4, data={"title": "first"}),
+        Event(timestamp=now + 11 * td1s, duration=2, data={"title": "third"}),
     ]
 
 
@@ -466,9 +468,8 @@ def test_flood_nested_event_keeps_input_events_unmodified_and_ids():
     assert outer.timestamp == outer_ts
 
 
-def test_flood_without_nested_events_runs_a_single_pass(monkeypatch):
-    # Filling a gap can leave neighbours that overlap by less than a
-    # millisecond. That must not send every query down the slow path.
+def test_flood_without_nested_events_skips_the_split(monkeypatch):
+    # Events that only touch or partly overlap must not take the slow path.
     import sys
 
     # aw_transform.flood is the function; the module lives in sys.modules.
@@ -532,3 +533,63 @@ def test_flood_rounds_starts_finer_than_a_millisecond():
     events = [Event(timestamp=start, duration=0, data={"app": "a"}) for _ in range(2)]
     events[1]["timestamp"] = start + timedelta(microseconds=75)
     assert flood(events) == []
+
+
+def test_flood_time_covered_by_an_outer_event_is_not_a_gap():
+    # ActivityWatch/aw-core#241: a covers 200-204, so b and c must not share it
+    events = [
+        Event(timestamp=now, duration=600, data={"app": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"app": "b"}),
+        Event(timestamp=now + 204 * td1s, duration=96, data={"app": "c"}),
+    ]
+    flooded = flood(events, pulsetime=5)
+    assert flooded == [
+        Event(timestamp=now, duration=100, data={"app": "a"}),
+        Event(timestamp=now + 100 * td1s, duration=100, data={"app": "b"}),
+        Event(timestamp=now + 200 * td1s, duration=4, data={"app": "a"}),
+        Event(timestamp=now + 204 * td1s, duration=96, data={"app": "c"}),
+        Event(timestamp=now + 300 * td1s, duration=300, data={"app": "a"}),
+    ]
+    assert flood(flooded, pulsetime=5) == flooded
+
+
+def test_flood_equal_nested_events_do_not_erase_the_outer_event_between_them():
+    # ActivityWatch/aw-core#241: b for 1 s every 5 s is 10 s of b, not 46 s
+    events = [Event(timestamp=now, duration=60, data={"app": "a"})] + [
+        Event(timestamp=now + i * 5 * td1s, duration=1, data={"app": "b"})
+        for i in range(1, 11)
+    ]
+    flooded = flood(events, pulsetime=5)
+    total = {"a": timedelta(), "b": timedelta()}
+    for e in flooded:
+        total[e.data["app"]] += e.duration
+    assert total == {"a": 50 * td1s, "b": 10 * td1s}
+
+
+def test_flood_covered_time_goes_to_the_last_event_that_covers_it():
+    # Compare with a second-by-second model. Filling gaps may only add time that
+    # no event covers.
+    rng = random.Random(241)
+    for _ in range(1000):
+        spans = sorted(
+            (rng.randrange(60), rng.randrange(20), rng.choice("abc"))
+            for _ in range(rng.randrange(1, 10))
+        )
+        events = [
+            Event(timestamp=now + start * td1s, duration=duration, data={"app": app})
+            for start, duration, app in spans
+        ]
+        flooded = flood(events, pulsetime=5)
+
+        for prev, nxt in zip(flooded, flooded[1:]):
+            assert prev.timestamp + prev.duration <= nxt.timestamp, spans
+        for second in range(80):
+            covering = [app for s, d, app in spans if s <= second < s + d]
+            if covering:
+                t = events[0].timestamp + (second + 0.5 - spans[0][0]) * td1s
+                got = [
+                    e.data["app"]
+                    for e in flooded
+                    if e.timestamp <= t < e.timestamp + e.duration
+                ]
+                assert got == [covering[-1]], (second, spans)
