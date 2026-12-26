@@ -39,3 +39,18 @@ def test_sort() -> None:
     e_sorted = sorted([e2, e1])
     assert e_sorted[0] == e1
     assert e_sorted[1] == e2
+
+
+def test_eq_and_ne_are_consistent() -> None:
+    """== ignores the id, so != must too (#234)"""
+    e1 = Event(id=1, timestamp=now, duration=td1s, data={"key": "val"})
+    e2 = Event(id=2, timestamp=now, duration=td1s, data={"key": "val"})
+    assert e1 == e2
+    assert not e1 != e2
+
+    e3 = Event(id=1, timestamp=now, duration=td1s, data={"key": "other"})
+    assert e1 != e3
+    assert not e1 == e3
+
+    with pytest.raises(TypeError):
+        e1 != {}  # noqa: B015
