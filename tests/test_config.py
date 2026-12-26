@@ -121,6 +121,32 @@ def test_file_with_settings_or_empty_is_left_alone(text):
     assert config_file().read_text() == text
 
 
+def test_write_protected_file_is_left_alone():
+    old = "[section]\n#somevalue = 600\n"
+    config_file().write_text(old)
+    config_file().chmod(0o444)
+    try:
+        config = load_config_toml(appname, default_config_str)
+        assert config[section]["somevalue"] == 12.3
+        assert config_file().read_text() == old
+    finally:
+        config_file().chmod(0o644)
+
+
+def test_setting_saved_while_loading_is_kept(monkeypatch):
+    saved = "[section]\nsomevalue = 600\n"
+    config_file().write_text("[section]\n#somevalue = 600\n")
+
+    # copymode() is the last step before the file is looked at again
+    monkeypatch.setattr(
+        "aw_core.config.shutil.copymode",
+        lambda *args: config_file().write_text(saved),
+    )
+    load_config_toml(appname, default_config_str)
+    assert config_file().read_text() == saved
+    assert [f.name for f in Path(config_dir).iterdir()] == [f"{appname}.toml"]
+
+
 def test_file_that_cannot_be_changed_still_loads(monkeypatch):
     def refuse(*args):
         raise PermissionError("read-only")

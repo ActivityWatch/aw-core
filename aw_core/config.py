@@ -62,15 +62,21 @@ def _add_how_to_change(path: str, config: str) -> None:
     # Replace the file in one step: several modules load aw-client.toml at once,
     # and none may find it half-written. realpath() keeps a symlink a symlink.
     path = os.path.realpath(path)
+    if not os.access(path, os.W_OK):
+        return
     tmp_path = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp_path, "w") as f:
             f.write(_HOW_TO_CHANGE + config)
         shutil.copymode(path, tmp_path)
-        os.replace(tmp_path, path)
+        with open(path) as f:
+            unchanged = f.read() == config
+        if unchanged:  # else somebody saved a setting since we read the file
+            os.replace(tmp_path, path)
     except OSError as e:
-        # The settings are loaded already, so a read-only file is no problem
+        # The settings are loaded already, so this is no problem
         logger.debug(f"Could not add the explanation to {path}: {e}")
+    finally:
         with suppress(OSError):
             os.remove(tmp_path)
 
