@@ -2,7 +2,8 @@ import ipaddress
 import logging
 import re
 import unicodedata
-from typing import List, Optional
+from functools import lru_cache
+from typing import Dict, List, Optional, Pattern
 from urllib.parse import unquote_to_bytes
 
 import idna
@@ -19,19 +20,21 @@ _SPECIAL_SCHEMES = {"http", "https", "ws", "wss", "ftp", "file"}
 _SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*):(.*)", re.DOTALL)
 # Characters a domain may not contain (after percent-decoding)
 _FORBIDDEN_HOST = set(" #%/:<>?@[\\]^|") | {chr(c) for c in range(0x20)} | {"\x7f"}
-# Percent-encode sets from the URL Standard
-_PATH_ENCODE = set(' "#<>?`{}')
-_QUERY_ENCODE = set(" \"#<>'")  # "'" only for special schemes, which is all we encode
+# Stripped from both ends of a URL
+_C0_CONTROL_OR_SPACE = "".join(chr(c) for c in range(0x21))
+# Characters to percent-encode, from the URL Standard's percent-encode sets:
+# always everything outside printable ASCII, plus the listed characters
+_C0_ENCODE = re.compile(r"[^\x20-\x7e]+")
+_HOST_ENCODE = re.compile(r"[^\x21-\x7e]+")
+_PATH_ENCODE = re.compile(r"""(?:[^\x21-\x7e]|["#<>?`{}])+""")
+_QUERY_ENCODE = re.compile(r"""(?:[^\x21-\x7e]|["#<>])+""")
+_SPECIAL_QUERY_ENCODE = re.compile(r"""(?:[^\x21-\x7e]|["#<>'])+""")
 
 
-def _percent_encode(text: str, encode_set: set) -> str:
-    out: List[str] = []
-    for char in text:
-        if ord(char) < 0x21 or ord(char) > 0x7E or char in encode_set:
-            out.extend(f"%{byte:02X}" for byte in char.encode("utf-8"))
-        else:
-            out.append(char)
-    return "".join(out)
+def _percent_encode(text: str, encode: Pattern[str]) -> str:
+    return encode.sub(
+        lambda m: "".join(f"%{byte:02X}" for byte in m.group().encode("utf-8")), text
+    )
 
 
 def _is_dot(segment: str, dots: str) -> bool:
@@ -213,6 +216,8 @@ def _serialize_ipv6(text: str) -> str:
     return f"{head}::{tail}"
 
 
+# A few hosts make up most of the URLs, and the UTS 46 steps are slow
+@lru_cache(maxsize=4096)
 def _parse_host(host: str) -> Optional[str]:
     """A special-scheme host as serialized by the URL Standard, or None if invalid."""
     if host.startswith("["):
@@ -266,7 +271,7 @@ def _split_special(scheme: str, rest: str) -> Optional[dict]:
         "$protocol": scheme,
         "$domain": _strip_www(parsed_host),
         "$path": _normalize_path(path or "/"),
-        "$params": _percent_encode(query, _QUERY_ENCODE),
+        "$params": _percent_encode(query, _SPECIAL_QUERY_ENCODE),
     }
 
 
@@ -310,7 +315,7 @@ def _split_file(rest: str) -> Optional[dict]:
         "$protocol": "file",
         "$domain": _strip_www(host) or "file",
         "$path": _normalize_path(path or "/", file=True, pipe_drive=pipe_drive),
-        "$params": _percent_encode(query, _QUERY_ENCODE),
+        "$params": _percent_encode(query, _SPECIAL_QUERY_ENCODE),
     }
 
 
@@ -348,7 +353,7 @@ def _split_other(scheme: str, rest: str) -> Optional[dict]:
             host, _, port = hostport.partition(":")
             if any(c in _OPAQUE_HOST_FORBIDDEN for c in host):
                 return None
-            host = _percent_encode(host, set())
+            host = _percent_encode(host, _HOST_ENCODE)
         if port and (not port.isascii() or not port.isdigit() or int(port) > 65535):
             return None
         path = _normalize_nonspecial_path(path) if path else ""
@@ -356,25 +361,15 @@ def _split_other(scheme: str, rest: str) -> Optional[dict]:
         path = _normalize_nonspecial_path(rest)
     else:
         # An opaque path (mailto:, about:, data:, javascript:)
-        path = _percent_encode_c0(rest)
+        path = _percent_encode(rest, _C0_ENCODE)
     return {
         "$protocol": scheme,
         # No host (e.g. about:blank): the scheme is the domain, so these don't
         # all cluster as an empty string.
         "$domain": _strip_www(host) or scheme,
         "$path": path,
-        "$params": _percent_encode(query, _QUERY_ENCODE - {"'"}),
+        "$params": _percent_encode(query, _QUERY_ENCODE),
     }
-
-
-def _percent_encode_c0(text: str) -> str:
-    out: List[str] = []
-    for char in text:
-        if ord(char) < 0x20 or ord(char) > 0x7E:
-            out.extend(f"%{byte:02X}" for byte in char.encode("utf-8"))
-        else:
-            out.append(char)
-    return "".join(out)
 
 
 def _normalize_nonspecial_path(path: str) -> str:
@@ -425,7 +420,7 @@ def _has_schemeless_authority(url: str) -> bool:
 def _split_url(url: str) -> Optional[dict]:
     # Like the URL Standard: strip leading/trailing C0 controls and spaces,
     # and remove tabs and newlines anywhere.
-    url = url.strip("".join(chr(c) for c in range(0x21)))
+    url = url.strip(_C0_CONTROL_OR_SPACE)
     url = re.sub(r"[\t\n\r]", "", url)
     try:
         if _has_schemeless_authority(url):
@@ -470,11 +465,15 @@ def split_url_events(events: List[Event]) -> List[Event]:
     supported URL are left unchanged. The original URL and other fields of
     the event are never removed.
     """
+    # Most URLs repeat, so split each one only once
+    split: Dict[str, Optional[dict]] = {}
     for event in events:
         url = event.data.get("url")
         if not isinstance(url, str):
             continue
-        fields = _split_url(url)
+        if url not in split:
+            split[url] = _split_url(url)
+        fields = split[url]
         if fields is not None:
             event.data.update(fields)
     return events
