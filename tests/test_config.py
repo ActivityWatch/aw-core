@@ -75,6 +75,65 @@ somevalue = 1000.1"""
     assert config[section]["somevalue"] == 1000.1
 
 
+def config_file() -> Path:
+    return Path(config_dir) / f"{appname}.toml"
+
+
+def test_new_file_says_how_to_change_a_setting():
+    load_config_toml(appname, default_config_str)
+    text = config_file().read_text()
+    assert text.startswith("# ")
+    assert "remove the #" in text
+
+    # Doing what it says works, for every setting in the file
+    config_file().write_text(text.replace("#somevalue = 12.3", "somevalue = 600"))
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somevalue"] == 600
+    assert config[section]["somestring"] == "Hello World!"
+
+
+def test_comments_in_the_defaults_get_no_second_hash():
+    load_config_toml(appname, '[section]\n# api_key = ""\nport = 5600')
+    text = config_file().read_text()
+    assert text.endswith('[section]\n# api_key = ""\n#port = 5600')
+
+
+def test_old_file_that_sets_nothing_gets_the_explanation_once():
+    # Written by an older version, then changed without removing the #
+    old = "[section]\n#somevalue = 600\n\n[section.auth]\n"
+    config_file().write_text(old)
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somevalue"] == 12.3
+
+    text = config_file().read_text()
+    assert "remove the #" in text
+    assert text.endswith(old)
+
+    load_config_toml(appname, default_config_str)
+    assert config_file().read_text() == text
+    assert [f.name for f in Path(config_dir).iterdir()] == [f"{appname}.toml"]
+
+
+@pytest.mark.parametrize("text", ["", "[section]\nsomevalue = 600\n#other = 1\n"])
+def test_file_with_settings_or_empty_is_left_alone(text):
+    config_file().write_text(text)
+    load_config_toml(appname, default_config_str)
+    assert config_file().read_text() == text
+
+
+def test_file_that_cannot_be_changed_still_loads(monkeypatch):
+    def refuse(*args):
+        raise PermissionError("read-only")
+
+    old = "[section]\n#somevalue = 600\n"
+    config_file().write_text(old)
+    monkeypatch.setattr("aw_core.config.os.replace", refuse)
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somevalue"] == 12.3
+    assert config_file().read_text() == old
+    assert [f.name for f in Path(config_dir).iterdir()] == [f"{appname}.toml"]
+
+
 @deprecation.fail_if_not_removed
 def test_config_ini():
     # Create default config

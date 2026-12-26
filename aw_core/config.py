@@ -1,5 +1,8 @@
 import logging
 import os
+import shutil
+from collections.abc import Mapping
+from contextlib import suppress
 from typing import Union
 
 import tomlkit
@@ -8,6 +11,15 @@ from deprecation import deprecated
 from aw_core import dirs
 
 logger = logging.getLogger(__name__)
+
+# On top of every config file that sets nothing yet: it holds only defaults that
+# are commented out, and changing one without removing the # has no effect.
+_HOW_TO_CHANGE = """\
+# These are the default settings, switched off by the # in front of them.
+# To change one, remove the # in front of its line, change the value,
+# save this file and restart ActivityWatch.
+
+"""
 
 
 def _merge(a: dict, b: dict, path=None):
@@ -32,13 +44,35 @@ def _merge(a: dict, b: dict, path=None):
 
 
 def _comment_out_toml(s: str):
-    # Only comment out keys, not headers or empty lines
+    # Only comment out keys, not headers, empty lines or what is a comment already
     return "\n".join(
         [
-            "#" + line if line.strip() and not line.strip().startswith("[") else line
+            "#" + line if line.strip() and line.strip()[0] not in "[#" else line
             for line in s.split("\n")
         ]
     )
+
+
+def _sets_nothing(config: Mapping) -> bool:
+    return all(isinstance(v, Mapping) and _sets_nothing(v) for v in config.values())
+
+
+def _add_how_to_change(path: str, config: str) -> None:
+    """Put the explanation on top of a file from a version that didn't write it."""
+    # Replace the file in one step: several modules load aw-client.toml at once,
+    # and none may find it half-written. realpath() keeps a symlink a symlink.
+    path = os.path.realpath(path)
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w") as f:
+            f.write(_HOW_TO_CHANGE + config)
+        shutil.copymode(path, tmp_path)
+        os.replace(tmp_path, path)
+    except OSError as e:
+        # The settings are loaded already, so a read-only file is no problem
+        logger.debug(f"Could not add the explanation to {path}: {e}")
+        with suppress(OSError):
+            os.remove(tmp_path)
 
 
 def load_config_toml(
@@ -55,10 +89,16 @@ def load_config_toml(
         with open(config_file_path) as f:
             config = f.read()
         config_toml = tomlkit.parse(config)
+        if (
+            config.strip()
+            and _sets_nothing(config_toml)
+            and not config.startswith(_HOW_TO_CHANGE)
+        ):
+            _add_how_to_change(config_file_path, config)
     else:
         # If file doesn't exist, write with commented-out default config
         with open(config_file_path, "w") as f:
-            f.write(_comment_out_toml(default_config))
+            f.write(_HOW_TO_CHANGE + _comment_out_toml(default_config))
         config_toml = dict()
 
     config = _merge(default_config_toml, config_toml)
