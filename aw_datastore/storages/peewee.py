@@ -369,6 +369,7 @@ class PeeweeStorage(AbstractStorage):
         buckets = {}
         unreadable_last = []
         for row in query.objects().iterator():
+            self.bucket_keys[row.id] = row.key
             metadata = row.json()
             if row.last_timestamp is not None:
                 try:

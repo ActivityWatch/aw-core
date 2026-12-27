@@ -773,3 +773,22 @@ def test_bucket_list_survives_an_event_that_ends_after_the_last_date():
         )
         listed = storage.buckets_with_last_updated()
         assert "last_updated" not in listed[bucket.bucket_id]
+
+
+def test_bucket_list_survives_unreadable_latest_on_uncached_bucket():
+    datastore = Datastore(PeeweeStorage, testing=True)
+    storage = datastore.storage_strategy
+    with TempTestBucket(datastore) as bucket:
+        bid = bucket.bucket_id
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        bucket.insert(Event(timestamp=base, duration=10, data={"i": 0}))
+        bad_id = bucket.insert(
+            Event(timestamp=base + timedelta(minutes=1), duration=10, data={"i": 1})
+        ).id
+        storage.db.execute_sql(
+            "UPDATE eventmodel SET timestamp = ? WHERE id = ?", ("not-a-time", bad_id)
+        )
+        # Simulate a bucket created by another connection after this instance started
+        storage.bucket_keys.pop(bid, None)
+        listed = storage.buckets_with_last_updated()
+        assert listed[bid]["last_updated"] == (base + timedelta(seconds=10)).isoformat()
