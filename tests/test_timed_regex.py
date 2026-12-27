@@ -147,6 +147,17 @@ def test_only_patterns_that_could_run_away_are_timed():
         assert hasattr(TimedPattern(risky), "_regex")
 
 
+@pytest.mark.parametrize("neighbour", ["tea.*", "tea(pot)?"])
+def test_rule_does_not_depend_on_its_neighbours(neighbour):
+    # re and regex disagree on whether \w matches this character.
+    value = "50 m²"
+    assert re.search(r"m\w$", value)
+    patterns = [r"m\w$", "^a.c", "x.*y", neighbour]
+    classes = [([p], Rule({"regex": p})) for p in patterns]
+    (event,) = categorize(_events(value), classes)
+    assert event.data["$category"] == [r"m\w$"]
+
+
 def test_ignore_case():
     assert TimedPattern("code", ignore_case=True).search("VS Code")
     assert not TimedPattern("code").search("VS Code")

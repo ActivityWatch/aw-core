@@ -80,23 +80,36 @@ class TimedPattern:
 def any_may_match(patterns: List[str], ignore_case: bool) -> Callable[[str], Any]:
     """One quick search for many patterns: falsy only if none of them matches.
 
+    The patterns that TimedPattern leaves to ``re`` are searched with ``re`` here, too:
+    ``regex`` reads a few characters differently (``\\w`` doesn't match "²"), and a rule
+    must not depend on which other rules it is combined with.
+
     One slow pattern makes the whole combination slow, so it gets only the short timeout,
     and then the answer is "maybe". It doesn't warn: the caller goes on with the patterns
     one by one, and the slow one among them says so.
     """
-    combined = "|".join(f"(?:{p})" for p in patterns)
-    compiled = re.compile(combined, re.IGNORECASE if ignore_case else 0)
-    if all(_cant_run_away(p) for p in patterns):
-        return compiled.search
-    timed = _compile_regex(combined, ignore_case)
+    flags = re.IGNORECASE if ignore_case else 0
+    everything = re.compile(_any_of(patterns), flags)
+    timed_patterns = [p for p in patterns if not _cant_run_away(p)]
+    if not timed_patterns:
+        return everything.search
+    timed = _compile_regex(_any_of(timed_patterns), ignore_case)
+    others = [p for p in patterns if _cant_run_away(p)]
+    search_others = re.compile(_any_of(others), flags).search if others else None
 
     def search(value: str) -> Any:
+        if search_others and search_others(value):
+            return True
         try:
             return timed.search(value, timeout=SHORT_TIMEOUT_SECONDS)
         except TimeoutError:
             return True
 
     return search
+
+
+def _any_of(patterns: List[str]) -> str:
+    return "|".join(f"(?:{p})" for p in patterns)
 
 
 def _compile_regex(pattern: str, ignore_case: bool) -> Any:
