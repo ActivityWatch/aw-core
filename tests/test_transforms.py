@@ -1,4 +1,5 @@
 from pprint import pprint
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -1573,3 +1574,46 @@ def test_merge_subwatcher_fields_does_not_mutate_inputs():
     # the no-overlap / empty-keys passthrough returns copies too
     passthrough = merge_subwatcher_fields(base, sub, [])
     assert passthrough[0] is not base[0] and passthrough[0].data is not base[0].data
+
+
+def test_merge_subwatcher_fields_looks_only_at_nearby_events(monkeypatch):
+    # A busy day has thousands of browser events. Going through all of them for
+    # each window event made a month in the web UI take many seconds.
+    module = sys.modules["aw_transform.merge_subwatcher_fields"]
+    calls = []
+    get_period = module._get_event_period
+    monkeypatch.setattr(
+        module, "_get_event_period", lambda e: calls.append(e) or get_period(e)
+    )
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    second = timedelta(seconds=1)
+    base = [Event(timestamp=now + i * 2 * second, duration=2) for i in range(200)]
+    sub = [
+        Event(timestamp=now + i * second, duration=1, data={"url": str(i)})
+        for i in range(400)
+    ]
+    result = merge_subwatcher_fields(base, sub, ["url"])
+    assert [e.data["url"] for e in result] == [str(i) for i in range(400)]
+    assert len(calls) == len(base) + len(sub)
+
+
+def test_merge_subwatcher_fields_long_sub_under_short_ones():
+    # The long event is still there after the short ones that started later
+    # ended, and the base events don't have to be in order.
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def at(start, duration, **data):
+        return Event(
+            timestamp=now + timedelta(seconds=start), duration=duration, data=data
+        )
+
+    sub = [at(0, 100, url="long"), at(10, 5, url="a"), at(20, 5, url="b")]
+    base = [at(50, 10), at(20, 10), at(100, 10), at(20, 0)]
+    result = merge_subwatcher_fields(base, sub, ["url"])
+    assert [(e.duration.total_seconds(), e.data.get("url")) for e in result] == [
+        (10, "long"),
+        (5, "b"),
+        (5, "long"),
+        (10, None),
+        (0, "b"),
+    ]
