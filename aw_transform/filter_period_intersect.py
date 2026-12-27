@@ -137,16 +137,18 @@ def filter_period_intersect(
         (e for e in filterevents if e.duration >= zero), key=lambda e: e["timestamp"]
     )
 
-    # A positive-duration filter contained in an earlier one adds no coverage.
-    # Drop it once, rather than rescanning it for every overlapping source event.
-    # Keep point filters: they can yield zero-duration slices at boundaries.
+    # A filter contained in an earlier one adds no coverage. Drop it once, rather
+    # than rescanning it for every overlapping source event.
+    # Keep a point filter at the end of an earlier one: it can yield a
+    # zero-duration slice there.
     irredundant_filters = []
     covered_until = None
     for event in filterevents:
         dur = event["duration"]
         end = event["timestamp"] + dur
         if dur == zero:
-            irredundant_filters.append(event)
+            if covered_until is None or end >= covered_until:
+                irredundant_filters.append(event)
         elif covered_until is None or end > covered_until:
             irredundant_filters.append(event)
             covered_until = end
