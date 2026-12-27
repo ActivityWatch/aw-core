@@ -367,6 +367,7 @@ class PeeweeStorage(AbstractStorage):
             _as_stored(EventModel.duration).alias("last_duration"),
         ).join(EventModel, peewee.JOIN.LEFT_OUTER, on=(EventModel.id == latest))
         buckets = {}
+        unreadable_last = []
         for row in query.objects().iterator():
             metadata = row.json()
             if row.last_timestamp is not None:
@@ -375,12 +376,17 @@ class PeeweeStorage(AbstractStorage):
                         _parse_db_timestamp(row.last_timestamp)
                         + timedelta(seconds=float(row.last_duration))
                     ).isoformat()
-                except _UNREADABLE_ROW as e:
-                    logger.warning(
-                        f"Unreadable last event of bucket '{row.id}', "
-                        f"not reporting last_updated: {e}"
-                    )
+                except _UNREADABLE_ROW:
+                    unreadable_last.append(row.id)
             buckets[row.id] = metadata
+        # A damaged row can sort above every real timestamp, so it stays the
+        # latest for good. Use the newest event that can be read instead.
+        for bucket_id in unreadable_last:
+            readable = self.get_events(bucket_id, 1)
+            if readable:
+                buckets[bucket_id]["last_updated"] = (
+                    readable[0].timestamp + readable[0].duration
+                ).isoformat()
         return buckets
 
     def iter_events(self, bucket_id):

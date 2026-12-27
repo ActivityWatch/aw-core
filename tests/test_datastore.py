@@ -731,7 +731,13 @@ def test_one_unreadable_event_does_not_fail_the_others(caplog, column, value):
         assert read(storage.get_events(bid, 2)) == [1, 0]
         assert read(storage.get_events(bid, 5)) == [1, 0]
         assert read(storage.iter_events(bid)) == [1, 0]
-        assert bid in storage.buckets_with_last_updated()
+        # The newest readable event, which is what a limit of 1 returns
+        last_updated = storage.buckets_with_last_updated()[bid].get("last_updated")
+        if column == "datastr":
+            # The time of this row is real, only its data is damaged
+            assert last_updated == (base + timedelta(minutes=2, seconds=10)).isoformat()
+        else:
+            assert last_updated == (base + timedelta(minutes=1, seconds=10)).isoformat()
         # Named once, although every read meets it
         assert caplog.text.count(f"unreadable event {ids[2]} of bucket '{bid}'") == 1
         # The lookback of a range comes from the longest duration in the bucket
