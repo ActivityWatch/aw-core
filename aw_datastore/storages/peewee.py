@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import weakref
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from typing import (
@@ -33,7 +34,7 @@ from peewee import (
 )
 
 from .abstract import AbstractStorage
-from .sqlite_recover import maybe_recover_malformed_sqlite
+from .sqlite_recover import hold_in_use_lock, maybe_recover_malformed_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +233,11 @@ class PeeweeStorage(AbstractStorage):
             )
             filepath = os.path.join(data_dir, filename)
         maybe_recover_malformed_sqlite(filepath)
+        # Held for as long as this storage exists, also while the connection is
+        # closed, so that no other server replaces the file in the meantime.
+        in_use_lock = hold_in_use_lock(filepath)
+        if in_use_lock is not None:
+            weakref.finalize(self, in_use_lock.close)
         self.db = _db
         self.db.init(
             filepath,

@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -17,6 +18,7 @@ from aw_datastore.storages.sqlite_recover import (
     _counts,
     _prepare_recovery_file,
     _reconstruct_missing_buckets,
+    hold_in_use_lock,
     is_sqlite_healthy,
     maybe_recover_malformed_sqlite,
     sanitize_dump_sql,
@@ -908,6 +910,80 @@ def test_recovers_a_file_whose_end_is_missing(tmp_path, monkeypatch, left_over):
     os.truncate(path, keep * _PAGE + left_over)
     assert not is_sqlite_healthy(path)
     assert _recovered_events(path) == 2000 - lost
+
+
+_FIRST_SERVER = """
+import sys
+from datetime import datetime, timezone
+from aw_core.models import Event
+from aw_datastore.storages.peewee import PeeweeStorage
+store = PeeweeStorage(testing=True, filepath=sys.argv[1])
+if sys.argv[2] == "between requests":  # aw-server closes it after each one
+    store.db.close()
+print("up", flush=True)
+sys.stdin.readline()
+for i in range(10):
+    now = datetime.now(timezone.utc)
+    store.insert_one("aw-watcher-window", Event(timestamp=now, data={"late": i}))
+store.db.close()
+print("done", flush=True)
+"""
+
+
+@pytest.mark.parametrize("connection", ["open", "between requests"])
+def test_does_not_replace_a_database_another_server_uses(tmp_path, connection):
+    """#256: the first server's later events went to the replaced file."""
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    first = subprocess.Popen(
+        [sys.executable, "-c", _FIRST_SERVER, path, connection],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert first.stdout.readline() == "up\n"
+        _damage(path, _event_leaves(path)[5] * _PAGE, bytes(_PAGE))
+        inode = os.stat(path).st_ino
+        with pytest.raises(SqliteRecoverError, match="another ActivityWatch server"):
+            PeeweeStorage(testing=True, filepath=path)
+        assert os.stat(path).st_ino == inode
+        assert _corrupt_sidecars(path) == []
+        out, _ = first.communicate("\n", timeout=30)
+        assert out == "done\n"
+    finally:
+        first.kill()
+        first.wait()
+    # With the first server gone, the next start repairs it, late events included.
+    store = PeeweeStorage(testing=True, filepath=path)
+    events = store.get_events("aw-watcher-window", limit=-1)
+    assert sum("late" in e.data for e in events) == 10
+    assert len(events) > 1900
+    _db.close()
+
+
+def test_a_healthy_database_can_be_shared(tmp_path):
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path)
+    first = hold_in_use_lock(path)
+    second = hold_in_use_lock(path)
+    assert first and second
+    store = PeeweeStorage(testing=True, filepath=path)
+    assert store.get_eventcount("aw-watcher-window") == 30
+    _db.close()
+    first.close()
+    second.close()
+
+
+def test_starts_and_repairs_without_a_lock_file(tmp_path):
+    """A lock file that can't be opened must not keep the server from starting."""
+    path = str(tmp_path / "a.db")
+    os.mkdir(path + ".lock")
+    _seed_peewee_db(path, n_events=2000)
+    _damage(path, _event_leaves(path)[5] * _PAGE, bytes(_PAGE))
+    store = PeeweeStorage(testing=True, filepath=path)
+    assert store.get_eventcount("aw-watcher-window") > 1900
+    _db.close()
 
 
 def _locked_db(tmp_path):

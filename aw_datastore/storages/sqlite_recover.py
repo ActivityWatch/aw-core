@@ -16,6 +16,9 @@ This module tries, in order:
 
 The original file is copied aside as ``<path>.corrupt-<UTC>`` before replacement.
 Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
+
+Nothing is replaced while another server uses the database: each one holds
+``<path>.lock`` for as long as it runs (see ``hold_in_use_lock``).
 """
 
 from __future__ import annotations
@@ -53,6 +56,57 @@ def _is_lock_error(exc: sqlite3.Error) -> bool:
         return code & 0xFF in (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED (+ extended)
     msg = str(exc).lower()
     return "database is locked" in msg or "database table is locked" in msg
+
+
+def _open_in_use_lock(path: str) -> sqlite3.Connection:
+    # An empty SQLite file, because SQLite's shared and exclusive locks work the
+    # same on every platform and end with the process. The database's own locks
+    # can't tell: aw-server closes its connections between requests.
+    return sqlite3.connect(
+        path + ".lock", timeout=0, isolation_level=None, check_same_thread=False
+    )
+
+
+def hold_in_use_lock(path: str) -> sqlite3.Connection | None:
+    """Mark ``path`` as in use until the returned connection is closed.
+
+    Any number of processes can hold the mark. Returns None if it could not be
+    set (e.g. the disk is full), which must not keep the server from starting.
+    """
+    con = None
+    try:
+        con = _open_in_use_lock(path)
+        con.execute("BEGIN")
+        con.execute("SELECT * FROM sqlite_master").fetchall()  # takes the lock
+        return con
+    except sqlite3.Error as exc:
+        logger.warning("Could not mark %s as in use: %s", path, exc)
+        if con is not None:
+            con.close()
+        return None
+
+
+def _keep_others_off(path: str) -> sqlite3.Connection | None:
+    """Reserve ``path`` until the returned connection is closed.
+
+    Raises if another server is using it already.
+    """
+    con = None
+    try:
+        con = _open_in_use_lock(path)
+        con.execute("BEGIN EXCLUSIVE")
+        return con
+    except sqlite3.Error as exc:
+        if con is not None:
+            con.close()
+        if _is_lock_error(exc):
+            raise SqliteRecoverError(
+                f"{path} is damaged, but another ActivityWatch server is using or "
+                "repairing it. It was left as it is. Stop the other server and "
+                "start this one again to repair it."
+            ) from exc
+        logger.warning("Could not check whether %s is in use: %s", path, exc)
+        return None
 
 
 def is_sqlite_healthy(path: str) -> bool:
@@ -97,6 +151,15 @@ def maybe_recover_malformed_sqlite(path: str) -> str | None:
             _manual_instructions(path)
             + f"\nAuto-recovery disabled via {AUTO_RECOVER_ENV}=0."
         )
+    lock = _keep_others_off(path)
+    try:
+        return _recover(path)
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+def _recover(path: str) -> str:
     sidecar = _copy_aside(path)
     logger.warning(
         "SQLite database %s is malformed; original copied to %s. Attempting recovery.",
