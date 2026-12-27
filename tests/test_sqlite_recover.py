@@ -1065,6 +1065,41 @@ def test_dump_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
 
 
 @_needs_cli
+@pytest.mark.parametrize("damaged", [False, True])
+def test_dump_finishing_at_timeout_keeps_completed_result(
+    tmp_path, monkeypatch, damaged
+):
+    """The deadline callback can run after both real sqlite3 processes exit."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    if damaged:
+        _damage(path, _event_leaves(path)[3] * _PAGE, b"\xff" * 64)
+
+    class DeadlineAfterWait:
+        def __init__(self, _seconds, callback):
+            self.callback = callback
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            # _recover_with_dump calls this just after waiting for both children.
+            self.callback()
+
+    monkeypatch.setattr(sqlite_recover.threading, "Timer", DeadlineAfterWait)
+    dest = str(tmp_path / "out.db")
+    assert sqlite_recover._recover_with_dump(shutil.which("sqlite3"), path, dest)
+    store = PeeweeStorage(testing=True, filepath=dest)
+    try:
+        events = store.get_events("aw-watcher-window", limit=-1)
+        assert len(events) > 0 if damaged else len(events) == 2000
+    finally:
+        _db.close()
+
+
+@_needs_cli
 @pytest.mark.parametrize("method", ["_recover_with_dump", "_recover_with_dbpage"])
 def test_cli_does_not_change_the_copy_of_the_original(tmp_path, method):
     """The sqlite3 CLI merges a WAL into the file it reads, unless told not to."""
@@ -1114,8 +1149,9 @@ def test_recover_with_invalid_utf8_gives_a_database_the_server_can_read(tmp_path
 
 
 @pytest.mark.parametrize("cli", [False, True])
+@pytest.mark.parametrize("scratch_full", [False, True])
 def test_hot_journal_recovery_preserves_original_and_reuses_it(
-    tmp_path, monkeypatch, cli
+    tmp_path, monkeypatch, cli, scratch_full
 ):
     """A crashed transaction must be rolled back only on a disposable copy."""
     import sys
@@ -1148,6 +1184,26 @@ def test_hot_journal_recovery_preserves_original_and_reuses_it(
     before = [Path(path + suffix).read_bytes() for suffix in ("", "-journal")]
     assert before[1][:8] == bytes.fromhex("d9d505f920a163d7")
     copy = _copy_aside(path)
+    if scratch_full:
+        import errno
+
+        copy2 = shutil.copy2
+
+        def no_space_for_scratch(src, dest, *args, **kwargs):
+            if Path(dest).name == "source.db":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return copy2(src, dest, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copy2", no_space_for_scratch)
+        for _ in range(2):
+            with pytest.raises(SqliteRecoverError, match="No space left on device"):
+                maybe_recover_malformed_sqlite(path)
+            assert [Path(path + s).read_bytes() for s in ("", "-journal")] == before
+            assert [Path(copy + s).read_bytes() for s in ("", "-journal")] == before
+            assert _copy_aside(path) == copy
+            assert _corrupt_sidecars(path) == [copy]
+            assert not Path(path + ".recovered-tmp").exists()
+        return
     for attempt in range(2):
         dest = str(tmp_path / f"out-{attempt}.db")
         assert sqlite_recover._try_recover(copy, dest)

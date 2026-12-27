@@ -200,6 +200,9 @@ def _try_recover(src: str, dest: str) -> bool:
         # A hot rollback journal needs a writable connection, even for a SELECT.
         # Never apply it to the preserved original: that rewrites the database
         # and deletes the journal, also preventing reuse on the next failed start.
+        # If the scratch copy cannot be made (e.g. disk full), leave recovery
+        # failed: neither a read-only row copy nor .dump can apply a hot journal,
+        # and opening the preserved source read-write would destroy that original.
         with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as tmp:
             scratch = os.path.join(tmp, "source.db")
             for suffix in ("", "-journal", "-wal", "-shm"):
@@ -359,6 +362,9 @@ def _recover_with_dump(sqlite_bin: str, src: str, dest: str) -> bool:
         timed_out = threading.Event()
 
         def expire() -> None:
+            # cancel() can race the callback after both waits have completed.
+            if dump.poll() is not None and load.poll() is not None:
+                return
             timed_out.set()
             dump.kill()
             load.kill()
