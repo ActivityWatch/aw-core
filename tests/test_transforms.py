@@ -3,6 +3,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from timeslot import Timeslot
 from aw_core.models import Event
 from aw_transform import (
     filter_period_intersect,
@@ -1580,10 +1581,18 @@ def test_merge_subwatcher_fields_looks_only_at_nearby_events(monkeypatch):
     # A busy day has thousands of browser events. Going through all of them for
     # each window event made a month in the web UI take many seconds.
     module = sys.modules["aw_transform.merge_subwatcher_fields"]
-    calls = []
-    get_period = module._get_event_period
+    reads = []
+
+    class Period(Timeslot):
+        def __getattribute__(self, name):
+            if name == "end":
+                reads.append(self)
+            return super().__getattribute__(name)
+
     monkeypatch.setattr(
-        module, "_get_event_period", lambda e: calls.append(e) or get_period(e)
+        module,
+        "_get_event_period",
+        lambda e: Period(e.timestamp, e.timestamp + e.duration),
     )
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     second = timedelta(seconds=1)
@@ -1594,7 +1603,8 @@ def test_merge_subwatcher_fields_looks_only_at_nearby_events(monkeypatch):
     ]
     result = merge_subwatcher_fields(base, sub, ["url"])
     assert [e.data["url"] for e in result] == [str(i) for i in range(400)]
-    assert len(calls) == len(base) + len(sub)
+    # A few reads per event. Visiting every sub for every base takes 80,000.
+    assert len(reads) < 10 * (len(base) + len(sub))
 
 
 def test_merge_subwatcher_fields_long_sub_under_short_ones():
