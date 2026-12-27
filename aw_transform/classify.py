@@ -1,11 +1,13 @@
 import hashlib
 import json
 import logging
-from typing import Callable, Pattern, List, Iterable, Tuple, Dict, Optional, Any
+from typing import Callable, List, Iterable, Tuple, Dict, Optional, Any
 import re
 
 from aw_core import Event
 from aw_core.cache import LRUCache
+
+from .timed_regex import TimedPattern, any_may_match
 
 
 logger = logging.getLogger(__name__)
@@ -38,7 +40,7 @@ def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
 
 
 class Rule:
-    regex: Optional[Pattern]
+    regex: Optional[TimedPattern]
     select_keys: Optional[List[str]]
     ignore_case: bool
     priority: Optional[int]
@@ -52,10 +54,7 @@ class Rule:
         regex_str = rules.get("regex", None)
         if regex_str:
             try:
-                self.regex = re.compile(
-                    regex_str,
-                    (re.IGNORECASE if self.ignore_case else 0) | re.UNICODE,
-                )
+                self.regex = TimedPattern(regex_str, ignore_case=self.ignore_case)
             except (re.error, TypeError) as e:
                 # An invalid user-supplied pattern — a malformed regex *or* a
                 # non-string value (e.g. {"regex": 123}) — should not crash
@@ -164,7 +163,8 @@ _Step = Tuple[Any, _Search, Optional[Tuple[str, ...]]]
 # A batch groups consecutive rules sharing (select_keys, ignore_case) with a fast
 # prefilter: either a tuple of pure-ASCII literal substrings (checked via C `in`
 # against a NUL-joined haystack) or a combined regex compiled with the batch's
-# uniform flags (preserving CPython sre's INFO prefix optimization).
+# uniform flags (preserving CPython sre's INFO prefix optimization, unless a rule in
+# it needs a time limit).
 _PlanBatch = Tuple[
     Optional[Tuple[str, ...]],  # literal prefilter substrings (all ASCII, no NUL)
     bool,  # ignore_case for literal prefilter
@@ -183,7 +183,9 @@ _UNSAFE_COMBINED_RE = re.compile(
 _REGEX_META_RE = re.compile(r"[.^$*+?{}\[\]\\()]")
 
 
-def _extract_ascii_literals(pattern: str, ignore_case: bool) -> Optional[Tuple[str, ...]]:
+def _extract_ascii_literals(
+    pattern: str, ignore_case: bool
+) -> Optional[Tuple[str, ...]]:
     """Return literal alternation substrings if `pattern` is pure literal(s), else None."""
     if not pattern or "\x00" in pattern or _REGEX_META_RE.search(pattern):
         return None
@@ -239,11 +241,8 @@ def _build_batches(steps: List[Tuple[Any, Rule]]) -> List[_PlanBatch]:
             else:
                 patterns = [rule.regex.pattern for _, rule in run]  # type: ignore[union-attr]
                 if not any(_UNSAFE_COMBINED_RE.search(p) for p in patterns):
-                    flags = (re.IGNORECASE if ignore_case else 0) | re.UNICODE
                     try:
-                        rx_prefilter = re.compile(
-                            "|".join(f"(?:{p})" for p in patterns), flags
-                        ).search
+                        rx_prefilter = any_may_match(patterns, ignore_case)
                     except re.error:
                         rx_prefilter = None
         batches.append((lit_prefilter, ignore_case, rx_prefilter, keys, step_items))
@@ -281,8 +280,12 @@ def _cached_plan(
     return plan
 
 
-def _matching(data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool) -> list:
+def _matching(
+    data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool
+) -> Tuple[list, bool]:
     """Classes whose rule matches any (selected) string value, like Rule.match.
+
+    The bool is False if a rule ran out of time, so that its class may be missing.
 
     String values are collected once per event instead of once per rule.
     Consecutive rules sharing ``(select_keys, ignore_case)`` share a fast
@@ -294,6 +297,7 @@ def _matching(data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool) ->
     all_joined_lower: Optional[str] = None
     selected: Dict[Tuple[str, ...], List[str]] = {}
     found = []
+    complete = True
     for lit_prefilter, ignore_case, rx_prefilter, keys, batch_steps in plan:
         if keys is None:
             values = all_values
@@ -335,13 +339,19 @@ def _matching(data: Dict[str, Any], plan: List[_PlanBatch], first_only: bool) ->
             if not any(rx_prefilter(v) for v in values):
                 continue
         for cls, search, _ in batch_steps:
+            timed_out = False
             for v in values:
-                if search(v):
+                matched = search(v)
+                if matched:
                     found.append(cls)
                     if first_only:
-                        return found
+                        return found, complete
                     break
-    return found
+                timed_out = timed_out or matched is False
+            else:
+                # Only a rule that matched none of the values can have missed one.
+                complete = complete and not timed_out
+    return found, complete
 
 
 def categorize(
@@ -352,7 +362,8 @@ def categorize(
     """Set ``$category`` on each event.
 
     Results are memoized per distinct event data within the call, and also
-    across calls when ``rules_key`` (from :func:`compile_rules`) is given.
+    across calls when ``rules_key`` (from :func:`compile_rules`) is given, unless
+    a rule ran out of time.
     """
     plan = _cached_plan(classes, rules_key, for_category=True)
     cache: Dict[Any, Tuple[str, ...]] = {}
@@ -364,9 +375,9 @@ def categorize(
             if memo_key is not None:
                 category = _category_memo.get(memo_key)
             if category is None:
-                match = _matching(e.data, plan, first_only=True)
+                match, complete = _matching(e.data, plan, first_only=True)
                 category = tuple(match[0]) if match else ("Uncategorized",)
-                if memo_key is not None:
+                if memo_key is not None and complete:
                     _category_memo.put(memo_key, category)
             cache[key] = category
         e.data["$category"] = list(category)
@@ -418,8 +429,9 @@ def tag(
             if memo_key is not None:
                 tags = _tag_memo.get(memo_key)
             if tags is None:
-                tags = tuple(_sorted_tags(_matching(e.data, plan, first_only=False)))
-                if memo_key is not None:
+                found, complete = _matching(e.data, plan, first_only=False)
+                tags = tuple(_sorted_tags(found))
+                if memo_key is not None and complete:
                     _tag_memo.put(memo_key, tags)
             cache[key] = tags
         e.data["$tags"] = list(tags)

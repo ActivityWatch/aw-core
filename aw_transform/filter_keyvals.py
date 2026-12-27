@@ -1,10 +1,16 @@
 import logging
+from functools import lru_cache
 from typing import List
-import re
 
 from aw_core.models import Event
 
+from .timed_regex import TimedPattern
+
 logger = logging.getLogger(__name__)
+
+
+# Shared across queries, so that a slow pattern is remembered as slow.
+_compile = lru_cache(maxsize=128)(TimedPattern)
 
 
 def filter_keyvals(
@@ -20,11 +26,11 @@ def filter_keyvals(
 
 
 def filter_keyvals_regex(events: List[Event], key: str, regex: str) -> List[Event]:
-    r = re.compile(regex)
+    r = _compile(regex)
 
     def predicate(event):
         value = event.data.get(key)
         # Non-string values (null, numbers, lists) never match, as in aw-server-rust.
-        return isinstance(value, str) and bool(r.findall(value))
+        return isinstance(value, str) and bool(r.search(value))
 
     return [e for e in events if predicate(e)]
