@@ -128,6 +128,11 @@ def test_categorize_matches_reference_randomized():
                     ["app", "title", "url"], rng.randint(0, 2)
                 )
             if rng.random() < 0.3:
+                del rule["regex"]
+                rule.pop("select_keys", None)
+                keys = rng.sample(["app", "title", "url", "n"], rng.randint(1, 2))
+                rule["fields"] = {k: rng.choice(words) for k in keys}
+            if rng.random() < 0.3:
                 rule["ignore_case"] = True
             classes.append([cat, rule])
         compiled = [(c, Rule(r)) for c, r in classes]

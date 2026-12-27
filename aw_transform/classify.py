@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+from functools import partial
 from typing import Callable, List, Iterable, Tuple, Dict, Optional, Any
 import re
 
@@ -42,6 +43,9 @@ def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
 class Rule:
     regex: Optional[TimedPattern]
     select_keys: Optional[List[str]]
+    # Per-field patterns, all of which must match (``{"app": "...", "title": "..."}``).
+    # Each pattern uses the same unanchored ``search`` as ``regex``.
+    fields: Optional[Dict[str, TimedPattern]]
     ignore_case: bool
     priority: Optional[int]
 
@@ -49,6 +53,13 @@ class Rule:
         self.select_keys = rules.get("select_keys", None)
         self.ignore_case = rules.get("ignore_case", False)
         self.priority = _parse_optional_priority(rules)
+        self.fields = None
+        if "fields" in rules:
+            # A fields rule carries no ``regex``, so servers that predate it
+            # match nothing for it instead of misclassifying events.
+            self.regex = None
+            self.fields = self._compile_fields(rules)
+            return
 
         # NOTE: Also checks that the regex isn't an empty string (which would erroneously match everything)
         regex_str = rules.get("regex", None)
@@ -70,7 +81,38 @@ class Rule:
         else:
             self.regex = None
 
+    def _compile_fields(
+        self, rules: Dict[str, Any]
+    ) -> Optional[Dict[str, TimedPattern]]:
+        fields = rules["fields"]
+        problem = None
+        if rules.get("regex") or rules.get("select_keys"):
+            problem = "'fields' cannot be combined with 'regex' or 'select_keys'"
+        elif not isinstance(fields, dict) or not fields:
+            problem = "'fields' must be a non-empty mapping of field to pattern"
+        elif not all(
+            isinstance(k, str) and k and isinstance(v, str) and v
+            for k, v in fields.items()
+        ):
+            problem = "'fields' keys and patterns must be non-empty strings"
+        if problem is None:
+            try:
+                return {
+                    k: TimedPattern(v, ignore_case=self.ignore_case)
+                    for k, v in fields.items()
+                }
+            except re.error as e:
+                problem = f"invalid pattern ({e})"
+        logger.warning(
+            "Invalid 'fields' in category/tag rule %r: %s; this rule will match nothing.",
+            fields,
+            problem,
+        )
+        return None
+
     def match(self, e: Event) -> bool:
+        if self.fields is not None:
+            return bool(_fields_match(self.fields, e.data))
         if self.select_keys:
             values = [e.data.get(key, None) for key in self.select_keys]
         else:
@@ -80,6 +122,25 @@ class Rule:
                 if isinstance(val, str) and self.regex.search(val):
                     return True
         return False
+
+
+def _fields_match(
+    fields: Dict[str, TimedPattern], data: Dict[str, Any]
+) -> Optional[bool]:
+    """Whether every field matches its own pattern.
+
+    Like :meth:`TimedPattern.search`: None if it doesn't match, and False if a
+    pattern ran out of time, so that the answer isn't known.
+    """
+    result: Optional[bool] = True
+    for key, pattern in fields.items():
+        val = data.get(key)
+        matched = pattern.search(val) if isinstance(val, str) else None
+        if matched is False:
+            result = False
+        elif not matched:
+            return None
+    return result
 
 
 def compile_rules(
@@ -158,7 +219,7 @@ def _data_key(e: Event) -> Tuple[Any, bool]:
     return tuple(items), stable
 
 
-_Search = Callable[[str], Any]
+_Search = Callable[[Any], Any]
 _Step = Tuple[Any, _Search, Optional[Tuple[str, ...]]]
 # A batch groups consecutive rules sharing (select_keys, ignore_case) with a fast
 # prefilter: either a tuple of pure-ASCII literal substrings (checked via C `in`
@@ -170,6 +231,7 @@ _PlanBatch = Tuple[
     bool,  # ignore_case for literal prefilter
     Optional[_Search],  # combined regex prefilter (used when literal prefilter is None)
     Optional[Tuple[str, ...]],  # select_keys
+    bool,  # a ``fields`` rule: its search takes the event's data, not one value
     List[_Step],
 ]
 _PREFILTER_BATCH_SIZE = 64
@@ -207,7 +269,12 @@ def _build_batches(steps: List[Tuple[Any, Rule]]) -> List[_PlanBatch]:
     i = 0
     n = len(steps)
     while i < n:
-        _, first_rule = steps[i]
+        first_cls, first_rule = steps[i]
+        if first_rule.fields is not None:
+            search = partial(_fields_match, first_rule.fields)
+            batches.append((None, False, None, None, True, [(first_cls, search, None)]))
+            i += 1
+            continue
         keys: Optional[Tuple[str, ...]] = (
             tuple(first_rule.select_keys) if first_rule.select_keys else None
         )
@@ -216,6 +283,8 @@ def _build_batches(steps: List[Tuple[Any, Rule]]) -> List[_PlanBatch]:
         while i < n and len(run) < _PREFILTER_BATCH_SIZE:
             cls, rule = steps[i]
             r_keys = tuple(rule.select_keys) if rule.select_keys else None
+            if rule.fields is not None:
+                break
             if r_keys != keys or rule.ignore_case != ignore_case:
                 break
             run.append((cls, rule))
@@ -245,7 +314,9 @@ def _build_batches(steps: List[Tuple[Any, Rule]]) -> List[_PlanBatch]:
                         rx_prefilter = any_may_match(patterns, ignore_case)
                     except re.error:
                         rx_prefilter = None
-        batches.append((lit_prefilter, ignore_case, rx_prefilter, keys, step_items))
+        batches.append(
+            (lit_prefilter, ignore_case, rx_prefilter, keys, False, step_items)
+        )
     return batches
 
 
@@ -255,12 +326,13 @@ def _plan(classes: List[Tuple[Any, Rule]], for_category: bool) -> List[_PlanBatc
     For categories the steps are ordered by (rank, position) descending, so the
     first match is exactly what :func:`_pick_category` would pick from all
     matches (highest rank, later rule on ties) and matching can stop early.
-    Rules without a regex never match and are dropped, as are empty categories.
+    Rules without a pattern never match and are dropped, as are empty categories.
     """
     steps = [
         (i, cls, rule)
         for i, (cls, rule) in enumerate(classes)
-        if rule.regex is not None and (cls or not for_category)
+        if (rule.regex is not None or rule.fields is not None)
+        and (cls or not for_category)
     ]
     if for_category:
         steps.sort(key=lambda s: (_effective_rank(s[1], s[2]), s[0]), reverse=True)
@@ -298,8 +370,11 @@ def _matching(
     selected: Dict[Tuple[str, ...], List[str]] = {}
     found = []
     complete = True
-    for lit_prefilter, ignore_case, rx_prefilter, keys, batch_steps in plan:
-        if keys is None:
+    for lit_prefilter, ignore_case, rx_prefilter, keys, by_field, batch_steps in plan:
+        values: List[Any]
+        if by_field:
+            values = [data]
+        elif keys is None:
             values = all_values
         else:
             values = selected.get(keys)  # type: ignore[assignment]
