@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import (
     Any,
     Dict,
@@ -48,6 +49,9 @@ _db = SqliteExtDatabase(None)
 
 
 LATEST_VERSION = 2
+
+# Range queries look back at least this far, whatever the longest event is.
+MIN_LOOKBACK_SECONDS = 24 * 60 * 60.0
 
 
 def auto_migrate(path: str) -> None:
@@ -222,6 +226,16 @@ class PeeweeStorage(AbstractStorage):
         self.db.connect()
 
         self.bucket_keys: Dict[str, int] = {}
+        # Longest event duration per bucket (seconds), which decides how far
+        # range queries look back: the database maximum (read on first use),
+        # and a floor that is raised *before* each write. A read needs no lock:
+        # an event written after it chose its lookback may be missed, as if the
+        # read had come first. The lock only keeps two writers from lowering
+        # each other's floor. A failed write or a delete may leave the value
+        # too high, which only widens the scan.
+        self._duration_floor_lock = Lock()
+        self._max_duration: Dict[str, float] = {}
+        self._duration_floor: Dict[str, float] = {}
         BucketModel.create_table(safe=True)
         EventModel.create_table(safe=True)
 
@@ -236,6 +250,42 @@ class PeeweeStorage(AbstractStorage):
     def update_bucket_keys(self) -> None:
         buckets = BucketModel.select()
         self.bucket_keys = {bucket.id: bucket.key for bucket in buckets}
+
+    def _forget_max_duration(self, bucket_id: str) -> None:
+        with self._duration_floor_lock:
+            self._max_duration.pop(bucket_id, None)
+            self._duration_floor.pop(bucket_id, None)
+
+    def _raise_max_duration(self, bucket_id: str, seconds: float) -> None:
+        """Call before the write that it covers."""
+        with self._duration_floor_lock:
+            if seconds > self._duration_floor.get(bucket_id, 0.0):
+                self._duration_floor[bucket_id] = seconds
+
+    def _earliest_overlapping(
+        self, bucket_id: str, starttime: datetime
+    ) -> Optional[datetime]:
+        """The earliest start an event that reaches ``starttime`` can have."""
+        max_duration = self._max_duration.get(bucket_id)
+        if max_duration is None:
+            value = (
+                EventModel.select(peewee.fn.MAX(EventModel.duration))
+                .where(EventModel.bucket == self.bucket_keys[bucket_id])
+                .scalar()
+            )
+            max_duration = self._max_duration[bucket_id] = float(value or 0)
+        # Read the floor after the database: a write that the query above did
+        # not see yet has raised it already.
+        max_duration = max(
+            max_duration,
+            self._duration_floor.get(bucket_id, 0.0),
+            MIN_LOOKBACK_SECONDS,
+        )
+        try:
+            # The extra second absorbs rounding.
+            return starttime - timedelta(seconds=max_duration + 1)
+        except OverflowError:
+            return None  # Before datetime.min, so it excludes nothing.
 
     def buckets(self) -> Dict[str, Dict[str, Any]]:
         return {bucket.id: bucket.json() for bucket in BucketModel.select()}
@@ -309,6 +359,7 @@ class PeeweeStorage(AbstractStorage):
         name: Optional[str] = None,
         data: Optional[Dict[str, Any]] = None,
     ):
+        self._forget_max_duration(bucket_id)
         BucketModel.create(
             id=bucket_id,
             type=type_id,
@@ -355,6 +406,7 @@ class PeeweeStorage(AbstractStorage):
             BucketModel.delete().where(
                 BucketModel.key == self.bucket_keys[bucket_id]
             ).execute()
+            self._forget_max_duration(bucket_id)
             self.update_bucket_keys()
         else:
             raise ValueError("Bucket did not exist, could not delete")
@@ -384,6 +436,7 @@ class PeeweeStorage(AbstractStorage):
         with self.db.atomic("IMMEDIATE"):
             self._check_event_bucket(bucket_id, event)
             e = EventModel.from_event(self.bucket_keys[bucket_id], event)
+            self._raise_max_duration(bucket_id, event.duration.total_seconds())
             # With an id set, save() is an UPDATE. It matches nothing if the event
             # was deleted or comes from another database, so insert it instead.
             # Keep nonnumeric string ids as no-ops, as before: they cannot be
@@ -422,6 +475,11 @@ class PeeweeStorage(AbstractStorage):
             # Chunking into lists of length 100 is needed here due to SQLITE_MAX_COMPOUND_SELECT
             # and SQLITE_LIMIT_VARIABLE_NUMBER under Windows.
             # See: https://github.com/coleifer/peewee/issues/948
+            if events_dictlist:
+                self._raise_max_duration(
+                    bucket_id,
+                    max(e.duration.total_seconds() for e in events if e.id is None),
+                )
             for chunk in chunks(events_dictlist, 100):
                 EventModel.insert_many(chunk).execute()
 
@@ -449,6 +507,7 @@ class PeeweeStorage(AbstractStorage):
         e.timestamp = event.timestamp
         e.duration = event.duration.total_seconds()
         e.datastr = json.dumps(event.data)
+        self._raise_max_duration(bucket_id, event.duration.total_seconds())
         e.save()
         event.id = e.id
         return event
@@ -462,6 +521,7 @@ class PeeweeStorage(AbstractStorage):
         )
 
     def replace(self, bucket_id, event_id, event):
+        self._raise_max_duration(bucket_id, event.duration.total_seconds())
         updated = (
             EventModel.update(
                 timestamp=event.timestamp,
@@ -515,11 +575,13 @@ class PeeweeStorage(AbstractStorage):
         params: List[Any] = [self.bucket_keys[bucket_id]]
 
         if starttime is not None:
-            # Index lower bound (assumes events aren't >24h), plus short-circuit
+            # Index lower bound from the bucket's longest event, plus short-circuit
             # so rows with timestamp >= starttime AND duration >= 0 skip the
             # expensive per-row strftime(julianday(...)) calculation.
-            clauses.append("timestamp >= ?")
-            params.append(starttime - timedelta(hours=24))
+            earliest = self._earliest_overlapping(bucket_id, starttime)
+            if earliest is not None:
+                clauses.append("timestamp >= ?")
+                params.append(earliest)
             clauses.append(
                 "((timestamp >= ? AND duration >= 0) OR "
                 "strftime('%Y-%m-%d %H:%M:%f+00:00', "
@@ -546,7 +608,9 @@ class PeeweeStorage(AbstractStorage):
         flat_cache: Dict[str, Dict[str, Any]] = {}
         try:
             # Normalize trim bounds once (matching Event._timestamp_parse ms truncation)
-            trim_start = _parse_db_timestamp(starttime) if starttime is not None else None
+            trim_start = (
+                _parse_db_timestamp(starttime) if starttime is not None else None
+            )
             trim_end = _parse_db_timestamp(endtime) if endtime is not None else None
             append = events.append
             for event_id, raw_ts, raw_dur, datastr in cursor:
@@ -577,12 +641,13 @@ class PeeweeStorage(AbstractStorage):
         endtime: Optional[datetime] = None,
     ) -> int:
         q = EventModel.select().where(EventModel.bucket == self.bucket_keys[bucket_id])
-        q = self._where_range(q, starttime, endtime)
+        q = self._where_range(q, bucket_id, starttime, endtime)
         return q.count()
 
     def _where_range(
         self,
         q,
+        bucket_id: str,
         starttime: Optional[datetime] = None,
         endtime: Optional[datetime] = None,
     ):
@@ -594,15 +659,21 @@ class PeeweeStorage(AbstractStorage):
 
         if starttime:
             # Faster WHERE to speed up slow query below, leads to ~2-3x speedup
-            # We'll assume events aren't >24h
-            q = q.where(starttime - timedelta(hours=24) <= EventModel.timestamp)
+            # An event that reaches starttime starts at most the bucket's
+            # longest duration before it.
+            earliest = self._earliest_overlapping(bucket_id, starttime)
+            if earliest is not None:
+                q = q.where(earliest <= EventModel.timestamp)
 
             # Short-circuit: rows starting at/after starttime with non-negative
             # duration always satisfy endtime >= starttime without running
             # strftime(julianday(...)) in SQLite.
             q = q.where(
                 ((EventModel.timestamp >= starttime) & (EventModel.duration >= 0))
-                | (starttime <= dt_plus_duration(EventModel.timestamp, EventModel.duration))
+                | (
+                    starttime
+                    <= dt_plus_duration(EventModel.timestamp, EventModel.duration)
+                )
             )
         if endtime:
             q = q.where(EventModel.timestamp <= endtime)

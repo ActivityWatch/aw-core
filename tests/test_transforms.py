@@ -26,6 +26,20 @@ from aw_transform.filter_period_intersect import _intersecting_eventpairs
 from aw_transform.split_url_events import _serialize_ipv6
 
 
+def test_simplify_string_leaves_events_without_the_key():
+    """A custom query can pass a key only some events have; an event without it
+    is left as it is instead of failing the query with a KeyError."""
+    events = [
+        Event(data={"label": "(99) Facebook"}),
+        Event(data={"app": "Firefox"}),
+    ]
+
+    simplified = simplify_string(events, "label")
+
+    assert simplified[0].data["label"] == "Facebook"
+    assert simplified[1].data == {"app": "Firefox"}
+
+
 def test_simplify_string():
     events = [
         Event(data={"label": "(99) Facebook"}),
