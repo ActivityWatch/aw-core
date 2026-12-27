@@ -943,6 +943,8 @@ def test_does_not_replace_a_database_another_server_uses(tmp_path, connection):
         stdout=subprocess.PIPE,
         text=True,
     )
+    watchdog = threading.Timer(60, first.kill)  # ends the readline() below
+    watchdog.start()
     try:
         assert first.stdout.readline() == "up\n"
         _damage(path, _event_leaves(path)[5] * _PAGE, bytes(_PAGE))
@@ -954,6 +956,7 @@ def test_does_not_replace_a_database_another_server_uses(tmp_path, connection):
         out, _ = first.communicate("\n", timeout=30)
         assert out == "done\n"
     finally:
+        watchdog.cancel()
         first.kill()
         first.wait()
     # With the first server gone, the next start repairs it, late events included.
@@ -989,6 +992,39 @@ def test_waits_for_a_repair_that_is_finishing(tmp_path):
     with pytest.raises(SqliteRecoverError, match="another ActivityWatch server"):
         _keep_others_off(path)
     server.close()
+
+
+def test_does_not_start_during_a_repair(tmp_path, monkeypatch):
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "IN_USE_TIMEOUT_SEC", 0.1)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path)
+    repair = _keep_others_off(path)
+    try:
+        with pytest.raises(SqliteRecoverError, match="is repairing"):
+            PeeweeStorage(testing=True, filepath=path)
+    finally:
+        repair.close()
+
+
+def test_does_not_repair_what_another_server_just_repaired(tmp_path, monkeypatch):
+    """Two servers find the damage; the second gets its turn after the repair."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path)
+    inode = os.stat(path).st_ino
+    results = [False]  # what the check said before the other server's repair
+    monkeypatch.setattr(
+        sqlite_recover,
+        "is_sqlite_healthy",
+        lambda p: results.pop() if results else is_sqlite_healthy(p),
+    )
+    assert maybe_recover_malformed_sqlite(path) is None
+    assert results == []
+    assert os.stat(path).st_ino == inode
+    assert _corrupt_sidecars(path) == []
 
 
 def test_starts_and_repairs_without_a_lock_file(tmp_path):

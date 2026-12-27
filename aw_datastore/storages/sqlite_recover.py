@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 AUTO_RECOVER_ENV = "AW_SQLITE_AUTO_RECOVER"
 RECOVER_TIMEOUT_SEC = 300
+# How long a starting server waits for another one that is ending a repair.
+IN_USE_TIMEOUT_SEC = 30
 
 
 class SqliteRecoverError(RuntimeError):
@@ -73,20 +75,25 @@ def _open_in_use_lock(path: str, timeout: float) -> sqlite3.Connection:
 def hold_in_use_lock(path: str) -> sqlite3.Connection | None:
     """Mark ``path`` as in use until the returned connection is closed.
 
-    Any number of processes can hold the mark. Returns None if it could not be
-    set (e.g. the disk is full), which must not keep the server from starting.
+    Any number of processes can hold the mark. Raises if another server is still
+    repairing the file. Returns None if the lock file could not be used (e.g. the
+    disk is full), which must not keep the server from starting.
     """
     con = None
     try:
-        # Wait for a repair that has just replaced the file and is finishing up.
-        con = _open_in_use_lock(path, timeout=10)
+        con = _open_in_use_lock(path, timeout=IN_USE_TIMEOUT_SEC)
         con.execute("BEGIN")
         con.execute("SELECT * FROM sqlite_master").fetchall()  # takes the lock
         return con
     except sqlite3.Error as exc:
-        logger.warning("Could not mark %s as in use: %s", path, exc)
         if con is not None:
             con.close()
+        if _is_lock_error(exc):
+            raise SqliteRecoverError(
+                f"Another ActivityWatch server is repairing {path}. "
+                "Start this one again when it is done."
+            ) from exc
+        logger.warning("Could not mark %s as in use: %s", path, exc)
         return None
 
 
@@ -157,6 +164,9 @@ def maybe_recover_malformed_sqlite(path: str) -> str | None:
         )
     lock = _keep_others_off(path)
     try:
+        # Another server may have repaired it since the check above.
+        if is_sqlite_healthy(path):
+            return None
         return _recover(path)
     finally:
         if lock is not None:
