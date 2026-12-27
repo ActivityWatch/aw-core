@@ -200,6 +200,23 @@ def _parse_db_timestamp(ts: Any) -> datetime:
     return parsed if parsed.tzinfo is timezone.utc else parsed.astimezone(timezone.utc)
 
 
+def _event_row_id(event_id: Any) -> Optional[int]:
+    """The row id that an event id refers to, or None if it cannot be one.
+
+    Peewee converts ids with int(), which turns 1.5 and True into row 1. Only
+    whole numbers and strings holding an integer refer to a row.
+    """
+    if isinstance(event_id, bool):
+        return None
+    try:
+        row_id = int(event_id)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isinstance(event_id, str) and row_id != event_id:
+        return None
+    return row_id
+
+
 class PeeweeStorage(AbstractStorage):
     sid = "peewee"
 
@@ -421,10 +438,11 @@ class PeeweeStorage(AbstractStorage):
             raise ValueError("Bucket did not exist, could not get metadata")
 
     def _check_event_bucket(self, bucket_id: str, event: Event) -> None:
-        if event.id is not None:
+        row_id = _event_row_id(event.id)
+        if row_id is not None:
             foreign = (
                 EventModel.select()
-                .where(EventModel.id == event.id)
+                .where(EventModel.id == row_id)
                 .where(EventModel.bucket != self.bucket_keys[bucket_id])
                 .exists()
             )
@@ -436,13 +454,16 @@ class PeeweeStorage(AbstractStorage):
         with self.db.atomic("IMMEDIATE"):
             self._check_event_bucket(bucket_id, event)
             e = EventModel.from_event(self.bucket_keys[bucket_id], event)
+            if event.id is not None:
+                e.id = _event_row_id(event.id)
+                if e.id is None:
+                    # Not an id that a row can have: drop the event, as before for
+                    # nonnumeric strings, so the rest of a batch is still stored.
+                    return event
             self._raise_max_duration(bucket_id, event.duration.total_seconds())
             # With an id set, save() is an UPDATE. It matches nothing if the event
             # was deleted or comes from another database, so insert it instead.
-            # Keep nonnumeric string ids as no-ops, as before: they cannot be
-            # inserted into SQLite's integer primary key. Use Peewee's conversion
-            # so numeric string ids still work like they do for updates.
-            if not e.save() and isinstance(EventModel.id.db_value(e.id), int):
+            if not e.save() and event.id is not None:
                 e.save(force_insert=True)
             event.id = e.id
         return event
