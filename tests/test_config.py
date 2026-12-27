@@ -75,6 +75,34 @@ somevalue = 1000.1"""
     assert config[section]["somevalue"] == 1000.1
 
 
+@pytest.mark.parametrize("start", [b"", b"\xef\xbb\xbf"], ids=["plain", "with BOM"])
+def test_config_is_read_as_utf8(start):
+    # Without encoding= this fails on Windows, and with a BOM everywhere
+    content = '[section]\nsomestring = "Économie & Hälsa"'.encode()
+    (Path(config_dir) / f"{appname}.toml").write_bytes(start + content)
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somestring"] == "Économie & Hälsa"
+
+
+def test_config_is_written_as_utf8():
+    save_config_toml(appname, '[section]\nsomestring = "Économie"')
+    saved = (Path(config_dir) / f"{appname}.toml").read_bytes()
+    assert "Économie".encode() in saved
+
+
+def test_config_in_the_system_encoding_still_loads(monkeypatch):
+    # An older editor on Windows may have saved the file as cp1252
+    path = Path(config_dir) / f"{appname}.toml"
+    path.write_bytes('[section]\nsomestring = "Économie"'.encode("cp1252"))
+
+    def windows_open(file, mode="r", encoding="cp1252"):
+        return open(file, mode, encoding=encoding)
+
+    monkeypatch.setattr("aw_core.config.open", windows_open, raising=False)
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somestring"] == "Économie"
+
+
 @deprecation.fail_if_not_removed
 def test_config_ini():
     # Create default config

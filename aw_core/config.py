@@ -41,6 +41,18 @@ def _comment_out_toml(s: str):
     )
 
 
+def _read_toml_file(path: str) -> str:
+    # TOML is UTF-8, but open() uses the system's encoding by default, which on
+    # Windows is another one. "-sig" skips the mark that Notepad may put in front.
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return f.read()
+    except UnicodeDecodeError:
+        # Saved in the system's encoding, which was read correctly until now
+        with open(path) as f:
+            return f.read()
+
+
 def load_config_toml(
     appname: str, default_config: str
 ) -> Union[dict, tomlkit.container.Container]:
@@ -52,12 +64,10 @@ def load_config_toml(
 
     # Override defaults from existing config file
     if os.path.isfile(config_file_path):
-        with open(config_file_path) as f:
-            config = f.read()
-        config_toml = tomlkit.parse(config)
+        config_toml = tomlkit.parse(_read_toml_file(config_file_path))
     else:
         # If file doesn't exist, write with commented-out default config
-        with open(config_file_path, "w") as f:
+        with open(config_file_path, "w", encoding="utf-8") as f:
             f.write(_comment_out_toml(default_config))
         config_toml = dict()
 
@@ -73,7 +83,7 @@ def save_config_toml(appname: str, config: str) -> None:
     config_dir = dirs.get_config_dir(appname)
     config_file_path = os.path.join(config_dir, f"{appname}.toml")
 
-    with open(config_file_path, "w") as f:
+    with open(config_file_path, "w", encoding="utf-8") as f:
         f.write(config)
 
 
