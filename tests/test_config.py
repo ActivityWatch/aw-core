@@ -98,7 +98,9 @@ def test_missing_config_is_written_as_utf8():
     config = load_config_toml(appname, defaults)
 
     assert config[section]["somestring"] == "Économie & Hälsa"
-    assert path.read_bytes() == '[section]\n#somestring = "Économie & Hälsa"'.encode()
+    assert path.read_bytes().replace(b"\r\n", b"\n") == (
+        '[section]\n#somestring = "Économie & Hälsa"'.encode()
+    )
     assert (
         load_config_toml(appname, defaults)[section]["somestring"] == "Économie & Hälsa"
     )
