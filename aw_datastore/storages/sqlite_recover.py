@@ -58,12 +58,15 @@ def _is_lock_error(exc: sqlite3.Error) -> bool:
     return "database is locked" in msg or "database table is locked" in msg
 
 
-def _open_in_use_lock(path: str) -> sqlite3.Connection:
+def _open_in_use_lock(path: str, timeout: float) -> sqlite3.Connection:
     # An empty SQLite file, because SQLite's shared and exclusive locks work the
     # same on every platform and end with the process. The database's own locks
     # can't tell: aw-server closes its connections between requests.
     return sqlite3.connect(
-        path + ".lock", timeout=0, isolation_level=None, check_same_thread=False
+        path + ".lock",
+        timeout=timeout,
+        isolation_level=None,
+        check_same_thread=False,
     )
 
 
@@ -75,7 +78,8 @@ def hold_in_use_lock(path: str) -> sqlite3.Connection | None:
     """
     con = None
     try:
-        con = _open_in_use_lock(path)
+        # Wait for a repair that has just replaced the file and is finishing up.
+        con = _open_in_use_lock(path, timeout=10)
         con.execute("BEGIN")
         con.execute("SELECT * FROM sqlite_master").fetchall()  # takes the lock
         return con
@@ -93,7 +97,7 @@ def _keep_others_off(path: str) -> sqlite3.Connection | None:
     """
     con = None
     try:
-        con = _open_in_use_lock(path)
+        con = _open_in_use_lock(path, timeout=0)
         con.execute("BEGIN EXCLUSIVE")
         return con
     except sqlite3.Error as exc:

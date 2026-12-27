@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -16,6 +17,7 @@ from aw_datastore.storages.sqlite_recover import (
     _assert_recovered_schema,
     _copy_aside,
     _counts,
+    _keep_others_off,
     _prepare_recovery_file,
     _reconstruct_missing_buckets,
     hold_in_use_lock,
@@ -973,6 +975,20 @@ def test_a_healthy_database_can_be_shared(tmp_path):
     _db.close()
     first.close()
     second.close()
+
+
+def test_waits_for_a_repair_that_is_finishing(tmp_path):
+    """Starting without the mark would leave the server open to the next repair."""
+    path = str(tmp_path / "a.db")
+    repair = _keep_others_off(path)
+    timer = threading.Timer(0.3, repair.close)
+    timer.start()
+    server = hold_in_use_lock(path)
+    timer.join()
+    assert server is not None
+    with pytest.raises(SqliteRecoverError, match="another ActivityWatch server"):
+        _keep_others_off(path)
+    server.close()
 
 
 def test_starts_and_repairs_without_a_lock_file(tmp_path):
