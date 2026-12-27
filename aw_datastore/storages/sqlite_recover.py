@@ -196,6 +196,29 @@ def _has_dbpage(sqlite_bin: str) -> bool:
 
 
 def _try_recover(src: str, dest: str) -> bool:
+    if os.path.exists(src + "-journal"):
+        # A hot rollback journal needs a writable connection, even for a SELECT.
+        # Never apply it to the preserved original: that rewrites the database
+        # and deletes the journal, also preventing reuse on the next failed start.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as tmp:
+            scratch = os.path.join(tmp, "source.db")
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                if os.path.exists(src + suffix):
+                    shutil.copy2(src + suffix, scratch + suffix)
+            con = sqlite3.connect(scratch)
+            try:
+                con.execute("SELECT name FROM sqlite_master").fetchall()
+            except sqlite3.Error as exc:
+                logger.info(
+                    "Rollback before recovery could not read the schema: %s", exc
+                )
+            finally:
+                con.close()
+            return _recover_from_source(scratch, dest)
+    return _recover_from_source(src, dest)
+
+
+def _recover_from_source(src: str, dest: str) -> bool:
     sqlite_bin = _sqlite_bin()
     if sqlite_bin is not None:
         done = _has_dbpage(sqlite_bin) and _recover_with_dbpage(sqlite_bin, src, dest)
@@ -258,7 +281,8 @@ def _read_only(src: str) -> list[str]:
     """Options that keep the sqlite3 CLI from changing the copy of the original.
 
     It would otherwise merge the WAL into it. A rollback journal is the
-    exception: a read-only connection cannot apply it, so it could read nothing.
+    exception: _try_recover uses a disposable source copy for that case, since
+    a read-only connection cannot apply it and could read nothing.
     """
     return [] if os.path.exists(src + "-journal") else ["-readonly"]
 
@@ -826,7 +850,14 @@ def _repair_buckets(path: str) -> None:
             try:
                 con.execute(update, (*values, key))
             except sqlite3.IntegrityError:  # another bucket has the repaired id
-                con.execute(update, (f"recovered-{key}", *values[1:], key))
+                fallback = f"recovered-{key}"
+                n = 0
+                while con.execute(
+                    "SELECT 1 FROM bucketmodel WHERE id = ?", (fallback,)
+                ).fetchone():
+                    n += 1
+                    fallback = f"recovered-{key}-{n}"
+                con.execute(update, (fallback, *values[1:], key))
         con.commit()
     except sqlite3.Error as exc:
         logger.warning("Could not check the buckets in %s: %s", path, exc)

@@ -1111,3 +1111,86 @@ def test_recover_with_invalid_utf8_gives_a_database_the_server_can_read(tmp_path
         assert len(store.get_events("aw-watcher-window", limit=-1)) > 1800
     finally:
         _db.close()
+
+
+@pytest.mark.parametrize("cli", [False, True])
+def test_hot_journal_recovery_preserves_original_and_reuses_it(
+    tmp_path, monkeypatch, cli
+):
+    """A crashed transaction must be rolled back only on a disposable copy."""
+    import sys
+    from pathlib import Path
+
+    from aw_datastore.storages import sqlite_recover
+
+    if cli and shutil.which("sqlite3") is None:
+        pytest.skip("needs the sqlite3 CLI")
+    if not cli:
+        monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=200)
+    # Spill an uncommitted transaction to disk, then crash without close/rollback.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sqlite3, sys; "
+            "c = sqlite3.connect(sys.argv[1]); "
+            "c.execute('PRAGMA journal_mode=DELETE'); "
+            "c.execute('PRAGMA cache_size=1'); "
+            "c.execute('BEGIN IMMEDIATE'); "
+            "c.execute(\"UPDATE eventmodel SET datastr = ?\", ('x' * 20000,)); "
+            "os._exit(0)",
+            path,
+        ],
+        check=True,
+    )
+    before = [Path(path + suffix).read_bytes() for suffix in ("", "-journal")]
+    assert before[1][:8] == bytes.fromhex("d9d505f920a163d7")
+    copy = _copy_aside(path)
+    for attempt in range(2):
+        dest = str(tmp_path / f"out-{attempt}.db")
+        assert sqlite_recover._try_recover(copy, dest)
+        assert [Path(copy + s).read_bytes() for s in ("", "-journal")] == before
+        assert _copy_aside(path) == copy
+        store = PeeweeStorage(testing=True, filepath=dest)
+        try:
+            assert store.get_eventcount("aw-watcher-window") == 200
+            assert len(store.get_events("aw-watcher-window", limit=-1)) == 200
+        finally:
+            _db.close()
+    assert len(_corrupt_sidecars(path)) == 1
+
+
+def test_bucket_repair_chooses_unused_fallback_id(tmp_path):
+    """Both the decoded ID and recovered-<key> can already belong to a bucket."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=5)
+    con = sqlite3.connect(path)
+    # An unrelated repair before the collision must survive too.
+    con.execute("UPDATE bucketmodel SET datastr = '{' WHERE key = 1")
+    con.execute(
+        "INSERT INTO bucketmodel SELECT 2, CAST(x'61ff' AS TEXT), 'bad date', "
+        "CAST(x'62ff' AS TEXT), type, client, hostname, '{' "
+        "FROM bucketmodel WHERE key = 1"
+    )
+    for key, bucket_id in [(3, "a\ufffd"), (4, "recovered-2"), (5, "recovered-2-1")]:
+        con.execute(
+            "INSERT INTO bucketmodel SELECT ?, ?, created, name, type, client, "
+            "hostname, '{}' FROM bucketmodel WHERE key = 1",
+            (key, bucket_id),
+        )
+    con.commit()
+    con.close()
+    sqlite_recover._repair_buckets(path)
+    store = PeeweeStorage(testing=True, filepath=path)
+    try:
+        buckets = store.buckets()
+        assert len(buckets) == 5
+        assert buckets["recovered-2-2"]["name"] == "b\ufffd"
+        assert buckets["aw-watcher-window"]["data"] == {}
+        assert store.get_eventcount("aw-watcher-window") == 5
+    finally:
+        _db.close()
