@@ -384,9 +384,13 @@ class PeeweeStorage(AbstractStorage):
         for bucket_id in unreadable_last:
             readable = self.get_events(bucket_id, 1)
             if readable:
-                buckets[bucket_id]["last_updated"] = (
-                    readable[0].timestamp + readable[0].duration
-                ).isoformat()
+                try:
+                    buckets[bucket_id]["last_updated"] = (
+                        readable[0].timestamp + readable[0].duration
+                    ).isoformat()
+                except _UNREADABLE_ROW:
+                    # Readable on its own, but its end is past datetime.max
+                    logger.warning(f"No last_updated for bucket '{bucket_id}'")
         return buckets
 
     def iter_events(self, bucket_id):

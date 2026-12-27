@@ -760,3 +760,16 @@ def test_one_unreadable_event_does_not_fail_the_others(caplog, column, value):
             f"UPDATE eventmodel SET {column} = ? WHERE id = ?", (value, ids[1])
         )
         assert read(storage.get_events(bid, 1)) == [0]
+
+
+def test_bucket_list_survives_an_event_that_ends_after_the_last_date():
+    datastore = Datastore(PeeweeStorage, testing=True)
+    storage = datastore.storage_strategy
+    with TempTestBucket(datastore) as bucket:
+        event_id = bucket.insert(Event(timestamp=now, duration=10)).id
+        storage.db.execute_sql(
+            "UPDATE eventmodel SET timestamp = ? WHERE id = ?",
+            ("9999-12-31T23:59:59+00:00", event_id),
+        )
+        listed = storage.buckets_with_last_updated()
+        assert "last_updated" not in listed[bucket.bucket_id]
