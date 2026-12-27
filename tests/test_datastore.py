@@ -696,7 +696,11 @@ def test_get_eventcount(bucket_cm):
     [
         ("datastr", '{"title": "cut'),
         ("timestamp", "not-a-time"),
+        ("timestamp", b"not text"),
+        ("timestamp", 9),
         ("duration", 1e20),
+        ("duration", "nan"),
+        ("duration", "abc"),
     ],
 )
 def test_one_unreadable_event_does_not_fail_the_others(caplog, column, value):
@@ -728,7 +732,22 @@ def test_one_unreadable_event_does_not_fail_the_others(caplog, column, value):
         assert read(storage.get_events(bid, 5)) == [1, 0]
         assert read(storage.iter_events(bid)) == [1, 0]
         assert bid in storage.buckets_with_last_updated()
-        assert f"unreadable event {ids[2]} of bucket '{bid}'" in caplog.text
+        # Named once, although every read meets it
+        assert caplog.text.count(f"unreadable event {ids[2]} of bucket '{bid}'") == 1
+        # The lookback of a range comes from the longest duration in the bucket
+        storage._forget_max_duration(bid)
+        assert read(storage.get_events(bid, -1, starttime=base)) == [1, 0]
+
+        # What a heartbeat does: read the last event, then replace that one
+        last = storage.get_events(bid, 1)[0]
+        last.duration = timedelta(seconds=20)
+        storage.replace_last(bid, last)
+        assert last.id == ids[1]
+        after = storage.get_events(bid, -1)
+        assert [(e.id, e.duration.total_seconds()) for e in after] == [
+            (ids[1], 20),
+            (ids[0], 10),
+        ]
 
         # Several in a row
         storage.db.execute_sql(
