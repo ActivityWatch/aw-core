@@ -90,6 +90,23 @@ def test_query2_signed_integer_literals(value):
     assert result == [value, {"priority": value}]
 
 
+@pytest.mark.parametrize(
+    "literal, message",
+    [
+        ("[1, 23", "Unclosed list"),
+        ("[1, [2, 3]", "Unclosed list"),
+        ('{"a": 12', "Unclosed dict"),
+        ('{"a": {"b": 1}', "Unclosed dict"),
+    ],
+)
+def test_query2_rejects_unclosed_collections(literal, message):
+    # An unclosed list/dict used to parse with its last character dropped,
+    # silently returning e.g. [1, 2] for "[1, 23".
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException, match=message):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
 @pytest.mark.parametrize("literal", ["-", "--1", "-x", "- 1"])
 def test_query2_rejects_invalid_negative_integer_literals(literal):
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -500,6 +517,23 @@ def test_query2_tag_requires_string_names():
     assert query("asd", ok_query, starttime, endtime, ds) == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    ['"Programming"', '[["Work"]]', '["Work", 1]'],
+)
+def test_query2_categorize_requires_list_of_string_names(name):
+    """A category name that isn't a list of strings is a query error, like in
+    aw-server-rust, instead of a string being split into characters (#232)"""
+    starttime = iso8601.parse_date("1970-01-01")
+    endtime = iso8601.parse_date("1970-01-02")
+    example_query = f"""
+        events = [];
+        RETURN = categorize(events, [[{name}, {{"type": "regex", "regex": "Code"}}]]);
+    """
+    with pytest.raises(QueryFunctionException, match="list of strings"):
+        query("asd", example_query, starttime, endtime, mock_ds)
+
+
 @pytest.mark.parametrize("datastore", param_datastore_objects())
 def test_query2_categorize_invalid_regex_does_not_crash(datastore):
     # The reported failure (#1340) is at the query entrypoint: a malformed
@@ -644,6 +678,88 @@ def test_query2_malformed_rules_are_query_errors(q):
             iso8601.parse_date("1970-01-02"),
             mock_ds,
         )
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+@pytest.mark.parametrize(
+    "offsets,expected_sizes", [((0, 13, 26), [3]), ((0, 3600, 7200), [1, 1, 1])]
+)
+def test_query2_chunk_events_by_key_bucket_gaps(datastore, offsets, expected_sizes):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with TempTestBucket(datastore) as bucket:
+        for offset in offsets:
+            bucket.insert(
+                Event(
+                    timestamp=start + timedelta(seconds=offset),
+                    duration=10,
+                    data={"app": "A"},
+                )
+            )
+        # Exercise the real newest-first datastore -> query wrapper path.
+        raw = query(
+            "test",
+            f'RETURN = query_bucket("{bucket.bucket_id}");',
+            start,
+            start + timedelta(hours=3),
+            datastore,
+        )
+        assert [e.timestamp for e in raw] == [
+            start + timedelta(seconds=s) for s in reversed(offsets)
+        ]
+        result = query(
+            "test",
+            f'RETURN = chunk_events_by_key(query_bucket("{bucket.bucket_id}"), "app");',
+            start,
+            start + timedelta(hours=3),
+            datastore,
+        )
+        assert [len(e.data["subevents"]) for e in result] == expected_sizes
+        assert [e.duration for e in result] == [
+            timedelta(seconds=10 * size) for size in expected_sizes
+        ]
+        assert result[0].timestamp == start
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_query2_chunk_events_by_key_skips_missing_keys(datastore):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with TempTestBucket(datastore) as bucket:
+        events = [
+            Event(timestamp=start, duration=10, data={}),
+            Event(
+                timestamp=start + timedelta(seconds=10), duration=10, data={"app": "A"}
+            ),
+            Event(timestamp=start + timedelta(seconds=20), duration=1, data={}),
+            Event(
+                timestamp=start + timedelta(seconds=23), duration=10, data={"app": "A"}
+            ),
+        ]
+        for event in events:
+            bucket.insert(event)
+        raw = query(
+            "test",
+            f'RETURN = query_bucket("{bucket.bucket_id}");',
+            start,
+            start + timedelta(hours=1),
+            datastore,
+        )
+        assert [event.timestamp for event in raw] == [
+            event.timestamp for event in reversed(events)
+        ]
+        chunks = query(
+            "test",
+            f'RETURN = chunk_events_by_key(query_bucket("{bucket.bucket_id}"), "app");',
+            start,
+            start + timedelta(hours=1),
+            datastore,
+        )
+        assert len(chunks) == 1
+        assert chunks[0].timestamp == events[1].timestamp
+        assert chunks[0].duration == timedelta(seconds=20)
+        assert [event.timestamp for event in chunks[0].data["subevents"]] == [
+            events[1].timestamp,
+            events[3].timestamp,
+        ]
 
 
 def test_query2_chunk_deprecation_logged_once(caplog):

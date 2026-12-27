@@ -199,3 +199,34 @@ class TestDirsIsolation:
         with patch.dict(os.environ, {"AW_PROFILE": "testing"}):
             cache = get_cache_dir()
         assert "activitywatch-testing" in cache
+
+
+@pytest.mark.parametrize("profile", ["", "default", "research", "testing"])
+def test_client_lock_cache_created_by_another_watcher(fake_dirs, monkeypatch, profile):
+    """Replay simultaneous watcher startup at get_cache_dir('client_locks')."""
+    monkeypatch.setenv("AW_PROFILE", profile)
+    appname = "activitywatch" + (f"-{profile}" if profile else "")
+    target = fake_dirs["cache"] / appname / "client_locks"
+    makedirs = os.makedirs
+    raced = False
+
+    def competing_makedirs(path, *args, **kwargs):
+        nonlocal raced
+        if Path(path) == target and not raced:
+            raced = True
+            # The other watcher creates the directory after our existence check.
+            makedirs(path, exist_ok=True)
+        return makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr("aw_core.dirs.os.makedirs", competing_makedirs)
+    assert get_cache_dir("client_locks") == str(target)
+    assert raced
+    assert target.is_dir()
+
+
+def test_cache_directory_cannot_be_an_existing_file(fake_dirs):
+    target = fake_dirs["cache"] / "activitywatch" / "client_locks"
+    target.parent.mkdir(parents=True)
+    target.write_text("not a directory")
+    with pytest.raises(FileExistsError):
+        get_cache_dir("client_locks")

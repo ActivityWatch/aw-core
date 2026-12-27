@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "aw-core"
-version = "0.5.18"
+version = "0.6.0"
 description = "Core library for ActivityWatch"
 authors = ["Erik Bjäreholt <erik@bjareho.lt>", "Johan Bjäreholt <johan@bjareho.lt>"]
 license = "MPL-2.0"
@@ -31,6 +31,7 @@ tomlkit = "*"
 deprecation = "*"
 timeslot = "*"
 click = "*"
+regex = ">=2022.1.18"  # like re, but a match can time out
 idna = ">=3.0"  # UTS 46 host processing in split_url_events, as in the URL Standard
 
 [tool.poetry.group.dev.dependencies]

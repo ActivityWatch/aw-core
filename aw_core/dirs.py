@@ -135,8 +135,7 @@ def _get_appname() -> str:
 
 
 def ensure_path_exists(path: str) -> None:
-    if not os.path.exists(path):
-        os.makedirs(path)
+    os.makedirs(path, exist_ok=True)
 
 
 def _ensure_returned_path_exists(f: GetDirFunc) -> GetDirFunc:

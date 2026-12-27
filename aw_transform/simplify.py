@@ -13,6 +13,11 @@ def simplify_string(events: List[Event], key: str = "title") -> List[Event]:
     re_fps = re.compile(r"FPS:\s+[0-9\.]+")
 
     for e in events:
+        if key not in e.data:
+            # A custom query can pass a key that only some of its events have:
+            # one without it is left as it is rather than failing the query.
+            continue
+
         # Remove prefixes that are numbers within parenthesis
         # Example: "(2) Facebook" -> "Facebook"
         # Example: "(1) YouTube" -> "YouTube"

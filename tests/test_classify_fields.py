@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timezone
 
 from aw_core import Event
+from aw_transform import classify
 from aw_transform.classify import Rule, categorize, compile_rules, tag
 
 TS = datetime(2020, 1, 1, tzinfo=timezone.utc)
@@ -106,3 +107,35 @@ def test_empty_regex_or_select_keys_count_as_unset():
         {"fields": {"app": "mstsc"}, "select_keys": []},
     ):
         assert Rule(spec).match(_event("mstsc.exe", "x"))
+
+
+def test_fields_rule_between_batched_rules():
+    # Plain rules are grouped behind a shared prefilter; a fields rule among them
+    # must neither join a group nor change the order of the ranks.
+    classes = [([f"P{i}"], {"type": "regex", "regex": f"word{i}"}) for i in range(5)]
+    classes.append((["Both"], {"type": "regex", "fields": {"app": "a", "title": "b"}}))
+    classes += [([f"Q{i}"], {"type": "regex", "regex": f"term{i}"}) for i in range(5)]
+    rules_key, compiled = compile_rules(classes)
+    events = [
+        _event("a", "b"),
+        _event("a", "b word1"),
+        _event("a", "b term1"),
+        _event("a", "word1"),
+    ]
+    out = categorize(events, compiled, rules_key=rules_key)
+    # At the same depth the later rule wins.
+    assert [e.data["$category"] for e in out] == [["Both"], ["Both"], ["Q1"], ["P1"]]
+
+
+def test_field_pattern_that_runs_away_is_stopped_and_not_remembered(monkeypatch):
+    monkeypatch.setattr("aw_transform.timed_regex.TIMEOUT_SECONDS", 0.05)
+    slow = {"type": "regex", "fields": {"app": "mstsc", "title": r"(a|aa)+$"}}
+    rules_key, compiled = compile_rules([(RDP, slow)])
+    title = "a" * 60 + "!"
+    before = len(classify._category_memo)
+    out = categorize([_event("mstsc", title)], compiled, rules_key=rules_key)
+    assert out[0].data["$category"] == ["Uncategorized"]
+    assert len(classify._category_memo) == before
+    # Another field that doesn't match settles it, so this answer is remembered.
+    categorize([_event("other", title)], compiled, rules_key=rules_key)
+    assert len(classify._category_memo) == before + 1

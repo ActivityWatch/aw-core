@@ -26,6 +26,20 @@ from aw_transform.filter_period_intersect import _intersecting_eventpairs
 from aw_transform.split_url_events import _serialize_ipv6
 
 
+def test_simplify_string_leaves_events_without_the_key():
+    """A custom query can pass a key only some events have; an event without it
+    is left as it is instead of failing the query with a KeyError."""
+    events = [
+        Event(data={"label": "(99) Facebook"}),
+        Event(data={"app": "Firefox"}),
+    ]
+
+    simplified = simplify_string(events, "label")
+
+    assert simplified[0].data["label"] == "Facebook"
+    assert simplified[1].data == {"app": "Firefox"}
+
+
 def test_simplify_string():
     events = [
         Event(data={"label": "(99) Facebook"}),
@@ -80,6 +94,19 @@ def test_filter_keyval_regex_keyerror():
     ]
     events_re = filter_keyvals_regex(events, "label", "aa|cc")
     assert len(events_re) == 2
+
+
+def test_filter_keyval_regex_non_string_values():
+    # Non-string values (null titles, numbers, $category lists) never match,
+    # like aw-server-rust, instead of raising TypeError mid-query.
+    events = [
+        Event(data={"label": "aa"}),
+        Event(data={"label": None}),
+        Event(data={"label": 12}),
+        Event(data={"label": ["aa"]}),
+    ]
+    events_re = filter_keyvals_regex(events, "label", "aa|12")
+    assert [e.data["label"] for e in events_re] == ["aa"]
 
 
 def test_intersecting_eventpairs():
@@ -210,6 +237,112 @@ def test_filter_period_intersect_overlapping_filters():
         ]
 
 
+def test_filter_period_intersect_overlapping_events():
+    """An event nested in a longer one is kept after the longer one ran past a
+    filter event (ActivityWatch/aw-core#210, item 2)."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def ev(start, duration, title):
+        return Event(
+            timestamp=now + start * td1s,
+            duration=duration * td1s,
+            data={"title": title},
+        )
+
+    def summary(events):
+        return [
+            ((e.timestamp - now) / td1s, e.duration / td1s, e.data["title"])
+            for e in events
+        ]
+
+    # The issue's repro
+    res = filter_period_intersect(
+        [ev(0, 10, "long"), ev(2, 2, "short")], [ev(0, 3, ""), ev(5, 5, "")]
+    )
+    assert summary(res) == [(0, 3, "long"), (2, 1, "short"), (5, 5, "long")]
+
+    # Unsorted overlapping events, like concat() of two buckets
+    res = filter_period_intersect(
+        [ev(0, 4, "a"), ev(10, 10, "a"), ev(2, 10, "b"), ev(13, 1, "b")],
+        [ev(1, 2, ""), ev(5, 6, ""), ev(12, 3, "")],
+    )
+    assert summary(res) == [
+        (1, 2, "a"),
+        (2, 1, "b"),
+        (5, 6, "b"),
+        (10, 1, "a"),
+        (12, 3, "a"),
+        (13, 1, "b"),
+    ]
+
+
+def test_filter_period_intersect_overlapping_events_randomized():
+    """Each event keeps exactly the seconds covered by the filter events."""
+    import random
+
+    rng = random.Random(210)
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def sec(t):
+        return int((t - now) / td1s)
+
+    for _ in range(2000):
+        events = [
+            Event(
+                timestamp=now + rng.randrange(30) * td1s,
+                duration=rng.randrange(1, 16) * td1s,
+                data={"i": i},
+            )
+            for i in range(rng.randrange(1, 7))
+        ]
+        filters = [
+            Event(
+                timestamp=now + rng.randrange(30) * td1s,
+                duration=rng.randrange(1, 11) * td1s,
+            )
+            for _ in range(rng.randrange(1, 7))
+        ]
+        covered = {
+            t
+            for f in filters
+            for t in range(sec(f.timestamp), sec(f.timestamp + f.duration))
+        }
+        res = filter_period_intersect(events, filters)
+        for e in events:
+            span = set(range(sec(e.timestamp), sec(e.timestamp + e.duration)))
+            got = sum(r.duration / td1s for r in res if r.data["i"] == e.data["i"])
+            assert got == len(covered & span), (events, filters, res)
+
+
+def test_filter_period_intersect_redundant_filters_scale(monkeypatch):
+    """Nested filters must not be rescanned for every overlapping source."""
+    from timeslot import Timeslot
+
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+    n = 300
+    events = [Event(timestamp=now + i * td1s, duration=3 * n * td1s) for i in range(n)]
+    filters = [Event(timestamp=now, duration=2 * n * td1s)] + [
+        Event(timestamp=now + i * td1s, duration=td1s) for i in range(1, n)
+    ]
+    comparisons = 0
+    intersection = Timeslot.intersection
+
+    def counted_intersection(self, other):
+        nonlocal comparisons
+        comparisons += 1
+        return intersection(self, other)
+
+    monkeypatch.setattr(Timeslot, "intersection", counted_intersection)
+    result = filter_period_intersect(events, filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now + i * td1s, (2 * n - i) * td1s) for i in range(n)
+    ]
+    assert comparisons <= 2 * n
+
+
 def test_filter_period_intersect_zero_duration():
     """Zero-duration events within a filter event are kept, boundaries included."""
     now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
@@ -220,6 +353,27 @@ def test_filter_period_intersect_zero_duration():
         assert filter_period_intersect(to_filter, filter_with) == (
             to_filter if kept else []
         )
+
+
+def test_filter_period_intersect_nested_and_point_filters():
+    """Removing redundant filters preserves point slices and inclusive edges."""
+    now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    td1s = timedelta(seconds=1)
+
+    def ev(start, duration):
+        return Event(timestamp=now + start * td1s, duration=duration * td1s)
+
+    filters = [ev(0, 6), ev(2, 2), ev(6, 0), ev(8, 0)]
+    result = filter_period_intersect([ev(0, 10)], filters)
+    assert [(e.timestamp, e.duration) for e in result] == [
+        (now, 6 * td1s),
+        (now + 6 * td1s, 0 * td1s),
+        (now + 8 * td1s, 0 * td1s),
+    ]
+    for offset in [0, 2, 4, 6, 8]:
+        point = ev(offset, 0)
+        assert filter_period_intersect([point], filters) == [point]
+    assert filter_period_intersect([ev(7, 0)], filters) == []
 
 
 def test_period_union_does_not_modify_inputs():
@@ -431,6 +585,102 @@ def test_chunk_events_by_key():
     assert result[1].data["subevents"][0] == e3
 
 
+def test_chunk_events_by_key_respects_pulsetime_gap():
+    """A gap larger than pulsetime must split chunks, not only for the last pair."""
+    t0 = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
+    events = [
+        Event(timestamp=t0, duration=timedelta(seconds=10), data={"app": "A"}),
+        Event(
+            timestamp=t0 + timedelta(hours=1),
+            duration=timedelta(seconds=10),
+            data={"app": "A"},
+        ),
+    ]
+
+    with pytest.warns(DeprecationWarning):
+        chunks = chunk_events_by_key(events, "app", pulsetime=5)
+    assert len(chunks) == 2
+
+    # Control: events inside the pulse window still merge.
+    events[1].timestamp = t0 + timedelta(seconds=10)
+    with pytest.warns(DeprecationWarning):
+        chunks = chunk_events_by_key(events, "app", pulsetime=5)
+    assert len(chunks) == 1
+    assert chunks[0].duration == timedelta(seconds=20)
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 0, 2)])
+@pytest.mark.parametrize(
+    "offsets,expected_sizes",
+    [
+        ((0, 13, 26), [3]),  # Both gaps are 3s, despite summed duration being 20s.
+        ((0, 3600, 7200), [1, 1, 1]),
+        ((0, 13, 28), [2, 1]),  # A gap exactly equal to pulsetime still splits.
+    ],
+)
+def test_chunk_events_by_key_actual_gaps(order, offsets, expected_sizes):
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    events = [
+        Event(timestamp=t0 + timedelta(seconds=s), duration=10, data={"app": "A"})
+        for s in offsets
+    ]
+    supplied = [events[i] for i in order]
+    original = list(supplied)
+    with pytest.warns(DeprecationWarning):
+        chunks = chunk_events_by_key(supplied, "app", pulsetime=5)
+
+    assert [len(e.data["subevents"]) for e in chunks] == expected_sizes
+    assert [e.duration for e in chunks] == [
+        timedelta(seconds=10 * size) for size in expected_sizes
+    ]
+    assert [e for chunk in chunks for e in chunk.data["subevents"]] == events
+    assert supplied == original  # Sorting must not mutate the caller's list.
+    assert all(e.duration == timedelta(seconds=10) for e in events)
+
+
+def test_chunk_events_by_key_tracks_end_of_overlapping_events():
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    events = [
+        Event(timestamp=t0, duration=30, data={"app": "A"}),
+        Event(timestamp=t0 + timedelta(seconds=10), duration=1, data={"app": "A"}),
+        Event(timestamp=t0 + timedelta(seconds=33), duration=10, data={"app": "A"}),
+    ]
+    with pytest.warns(DeprecationWarning):
+        chunks = chunk_events_by_key(events, "app", pulsetime=5)
+    assert len(chunks) == 1
+    assert chunks[0].timestamp == t0
+    assert chunks[0].duration == timedelta(seconds=41)
+    assert chunks[0].data["subevents"] == events
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2, 3, 4), (4, 3, 2, 1, 0), (2, 0, 4, 1, 3)])
+@pytest.mark.parametrize("leading_missing", [False, True])
+def test_chunk_events_by_key_skips_missing_keys(order, leading_missing):
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    events = [
+        Event(timestamp=t0, duration=10, data={}),
+        Event(timestamp=t0 + timedelta(seconds=10), duration=10, data={"app": "A"}),
+        Event(timestamp=t0 + timedelta(seconds=20), duration=1, data={}),
+        Event(timestamp=t0 + timedelta(seconds=23), duration=10, data={"app": "A"}),
+        Event(timestamp=t0 + timedelta(seconds=60), duration=10, data={"app": "B"}),
+    ]
+    supplied = [events[i] for i in order if leading_missing or i != 0]
+    before = [event.to_json_dict() for event in supplied]
+    with pytest.warns(DeprecationWarning):
+        chunks = chunk_events_by_key(supplied, "app", pulsetime=5)
+
+    assert [chunk.data["app"] for chunk in chunks] == ["A", "B"]
+    assert [chunk.duration for chunk in chunks] == [
+        timedelta(seconds=20),
+        timedelta(seconds=10),
+    ]
+    assert [chunk.data["subevents"] for chunk in chunks] == [
+        [events[1], events[3]],
+        [events[4]],
+    ]
+    assert [event.to_json_dict() for event in supplied] == before
+
+
 def _split(url):
     e = Event(data={"url": url}, timestamp=datetime.now(timezone.utc), duration=1)
     return split_url_events([e])[0].data
@@ -589,6 +839,58 @@ def test_url_parse_event_like_url_standard():
         duration=1,
     )
     assert split_url_events([e])[0].data["$options"] == "old"
+
+
+def test_url_parse_repeated_events():
+    """Splitting a URL once per call gives every event its own, complete fields"""
+    urls = [
+        "https://www.example.com/a b?q='x'",
+        "https://bücher.example/ä?ö",
+        "https://xn--a/invalid",
+        "http://exa\x01mple.com/",
+        "http://a.com/\ud800",  # a lone surrogate can't be encoded
+        "about:blank",
+        "not a url",
+        5,
+    ]
+    now = datetime.now(timezone.utc)
+    events = [
+        Event(data={"url": u, "n": n}, timestamp=now) for n in (1, 2) for u in urls
+    ]
+    result = split_url_events(events)
+    assert [e.data for e in result] == [
+        {**_split(u), "n": n} for n in (1, 2) for u in urls
+    ]
+    assert "$domain" in result[0].data and "$domain" not in result[2].data
+    # The events don't share state
+    result[0].data["$domain"] = "changed"
+    assert result[len(urls)].data["$domain"] == "example.com"
+
+
+def test_url_percent_encode_sets():
+    """Every ASCII character, and some beyond, against the URL Standard's sets"""
+    # No "/\\" (separators), "?#" (end the path) or stripped "\t\n\r"
+    chars = [chr(c) for c in range(0x100)] + ["\u20ac", "\U0001f600", "\uffff"]
+    chars = [c for c in chars if c not in "/\\?#\t\n\r"]
+
+    def encode(char, also):
+        if 0x20 < ord(char) < 0x7F and char not in also:
+            return char
+        return "".join(f"%{b:02X}" for b in char.encode("utf-8"))
+
+    for char in chars:
+        text = f"a{char}{char}b"
+        special = _split(f"https://x.org/{text}?{text}")
+        assert special["$path"] == "/a" + encode(char, '"<>`{}') * 2 + "b"
+        assert special["$params"] == "a" + encode(char, "\"<>'") * 2 + "b"
+        other = _split(f"app://x/{text}?{text}")
+        assert other["$path"] == special["$path"]
+        assert other["$params"] == "a" + encode(char, '"<>') * 2 + "b"
+        opaque = _split(f"mailto:{text}")
+        assert (
+            opaque["$path"]
+            == "a" + (char if char == " " else encode(char, "")) * 2 + "b"
+        )
 
 
 def test_union():
