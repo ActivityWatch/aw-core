@@ -10,7 +10,7 @@ import subprocess
 
 import click
 
-from aw_cli.log import find_oldest_log, print_log, LOGLEVELS
+from aw_cli.log import find_latest_log, print_log, LOGLEVELS
 from typing import Optional
 
 
@@ -96,7 +96,7 @@ def logs(
 def _print_newest_log(
     path: Path, since: Optional[datetime], level: Optional[str]
 ) -> None:
-    logfile = find_oldest_log(path)
+    logfile = find_latest_log(path)
     if logfile:
         print_log(logfile, since, level)
     else:

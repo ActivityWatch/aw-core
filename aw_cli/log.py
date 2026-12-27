@@ -39,7 +39,7 @@ def print_log(
     print(f"  (Filtered {lines_printed}/{len(lines)} lines)")
 
 
-def find_oldest_log(path: Path) -> Optional[Path]:
+def find_latest_log(path: Path) -> Optional[Path]:
     """Return the most-recently-modified log file under *path*.
 
     Since aw-core #149 each profile runs in its own platform directory
