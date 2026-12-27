@@ -90,6 +90,20 @@ def test_config_is_written_as_utf8():
     assert "Économie".encode() in saved
 
 
+def test_missing_config_is_written_as_utf8():
+    path = Path(config_dir) / f"{appname}.toml"
+    assert not path.exists()
+    defaults = '[section]\nsomestring = "Économie & Hälsa"'
+
+    config = load_config_toml(appname, defaults)
+
+    assert config[section]["somestring"] == "Économie & Hälsa"
+    assert path.read_bytes() == '[section]\n#somestring = "Économie & Hälsa"'.encode()
+    assert (
+        load_config_toml(appname, defaults)[section]["somestring"] == "Économie & Hälsa"
+    )
+
+
 def test_config_in_the_system_encoding_still_loads(monkeypatch):
     # An older editor on Windows may have saved the file as cp1252
     path = Path(config_dir) / f"{appname}.toml"
