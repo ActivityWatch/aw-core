@@ -47,7 +47,8 @@ def test_deleted_titles_leave_the_file(tmp_path, storage, what):
             ds.delete_bucket("window")
         else:
             for event in ds["window"].get(limit=-1):
-                assert ds["window"].delete(event.id)
+                ds["window"].delete(event.id)
+            assert ds["window"].get(limit=-1) == []
         assert len(ds["keep"].get(limit=-1)) == 500
     finally:
         _close(ds)
