@@ -237,6 +237,9 @@ class PeeweeStorage(AbstractStorage):
             filepath,
             pragmas={
                 "journal_mode": "wal",
+                # Overwrite deleted events. SQLite only marks their space as
+                # free otherwise, and the text stays readable in the file.
+                "secure_delete": "on",
             },
         )
         logger.info(f"Using database file: {filepath}")

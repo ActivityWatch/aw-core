@@ -94,6 +94,8 @@ class SqliteStorage(AbstractStorage):
         self.conn.execute(INDEX_EVENTS_TABLE_STARTTIME)
         self.conn.execute(INDEX_EVENTS_TABLE_ENDTIME)
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        # Overwrite deleted events, their text stays in the file otherwise.
+        self.conn.execute("PRAGMA secure_delete=ON;")
         self.commit()
 
         if new_db_file and not ignore_migration_check:
