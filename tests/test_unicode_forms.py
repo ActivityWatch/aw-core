@@ -38,10 +38,14 @@ def _event(title: str) -> Event:
 )
 def test_rule_matches_either_form(word, rule_form, title_form, as_rule):
     title = normalize(title_form, f"{word} 2026.xlsx")
-    rule = Rule(as_rule(normalize(rule_form, word)))
+    spec = as_rule(normalize(rule_form, word))
+    rule = Rule(spec)
     assert rule.match(_event(title))
-    # Four and more rules are searched together first.
-    others = [([f"other{i}"], Rule({"regex": f"other{i}"})) for i in range(4)]
+    # Four and more rules with the same options are searched together first.
+    options = {k: v for k, v in spec.items() if k in ("ignore_case", "select_keys")}
+    others = [
+        ([f"other{i}"], Rule({"regex": f"other{i}", **options})) for i in range(4)
+    ]
     event = categorize([_event(title)], [*others, (["Work"], rule)])[0]
     assert event.data["$category"] == ["Work"]
     assert event.data["title"] == title  # recorded data stays as it is
@@ -54,7 +58,13 @@ def test_filter_keyvals_regex_matches_either_form(rule_form, title_form):
     assert filter_keyvals_regex([event], "title", normalize(rule_form, "データ"))
 
 
-def test_a_different_letter_still_does_not_match():
-    rules = [(["Work"], Rule({"regex": "データ"}))]
-    event = categorize([_event(normalize("NFD", "テータ"))], rules)[0]
+@pytest.mark.parametrize("rule_form", ["NFC", "NFD"])
+@pytest.mark.parametrize("title_form", ["NFC", "NFD"])
+@pytest.mark.parametrize(
+    "pattern, title",
+    [("テ", "データ"), ("cafe", "café"), ("データ", "テータ"), ("café", "cafe")],
+)
+def test_a_letter_with_a_mark_is_another_letter(pattern, title, rule_form, title_form):
+    rules = [(["Work"], Rule({"regex": normalize(rule_form, pattern)}))]
+    event = categorize([_event(normalize(title_form, title))], rules)[0]
     assert event.data["$category"] == ["Uncategorized"]
