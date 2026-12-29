@@ -54,9 +54,15 @@ class TimedPattern:
     search: Callable[[str], Any]
 
     def __init__(self, pattern: str, ignore_case: bool = False) -> None:
-        pattern = composed(pattern)
         # re decides what is valid, so rules and their error messages stay the same.
-        compiled = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            compiled = re.compile(composed(pattern), flags)
+            pattern = composed(pattern)
+        except re.error:
+            # Composing can break a pattern: the ends of the range [\uf900-\ufa6d] trade
+            # places. Then it is used as written.
+            compiled = re.compile(pattern, flags)
         self.pattern = pattern
         if _cant_run_away(pattern):
             self.search = compiled.search

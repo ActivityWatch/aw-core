@@ -68,3 +68,21 @@ def test_a_letter_with_a_mark_is_another_letter(pattern, title, rule_form, title
     rules = [(["Work"], Rule({"regex": normalize(rule_form, pattern)}))]
     event = categorize([_event(normalize(title_form, title))], rules)[0]
     assert event.data["$category"] == ["Uncategorized"]
+
+
+# Often part of a rule for "any kanji"; composed, its second range is no valid range
+KANJI = "^[\u4e00-\u9fa0\uf900-\ufa6d]+$"
+
+
+@pytest.mark.parametrize("ignore_case", [False, True])
+def test_rule_that_composing_would_break_is_used_as_written(ignore_case):
+    rule = Rule({"regex": KANJI, "ignore_case": ignore_case})
+    others = [
+        ([f"other{i}"], Rule({"regex": f"other{i}", "ignore_case": ignore_case}))
+        for i in range(4)
+    ]
+    for title, category in [("報告書", "Work"), ("report", "Uncategorized")]:
+        assert rule.match(_event(title)) == (category == "Work")
+        event = categorize([_event(title)], [*others, (["Work"], rule)])[0]
+        assert event.data["$category"] == [category]
+    assert len(filter_keyvals_regex([_event("報告書")], "title", KANJI)) == 1
