@@ -4,7 +4,7 @@ from typing import List
 
 from aw_core.models import Event
 
-from .timed_regex import TimedPattern
+from .timed_regex import TimedPattern, composed
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,6 @@ def filter_keyvals_regex(events: List[Event], key: str, regex: str) -> List[Even
     def predicate(event):
         value = event.data.get(key)
         # Non-string values (null, numbers, lists) never match, as in aw-server-rust.
-        return isinstance(value, str) and bool(r.search(value))
+        return isinstance(value, str) and bool(r.search(composed(value)))
 
     return [e for e in events if predicate(e)]

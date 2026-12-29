@@ -8,7 +8,7 @@ import re
 from aw_core import Event
 from aw_core.cache import LRUCache
 
-from .timed_regex import TimedPattern, any_may_match
+from .timed_regex import TimedPattern, any_may_match, composed
 
 
 logger = logging.getLogger(__name__)
@@ -132,7 +132,7 @@ class Rule:
             values = list(e.data.values())
         if self.regex:
             for val in values:
-                if isinstance(val, str) and self.regex.search(val):
+                if isinstance(val, str) and self.regex.search(composed(val)):
                     return True
         return False
 
@@ -148,7 +148,7 @@ def _fields_match(
     result: Optional[bool] = True
     for key, pattern in fields.items():
         val = data.get(key)
-        matched = pattern.search(val) if isinstance(val, str) else None
+        matched = pattern.search(composed(val)) if isinstance(val, str) else None
         if matched is False:
             result = False
         elif not matched:
@@ -377,7 +377,7 @@ def _matching(
     prefilter (C substring scan for literal batches, or uniform-flag combined
     regex otherwise) so non-matching batches are skipped in one pass.
     """
-    all_values = [v for v in data.values() if isinstance(v, str)]
+    all_values = [composed(v) for v in data.values() if isinstance(v, str)]
     all_joined: Optional[str] = None
     all_joined_lower: Optional[str] = None
     selected: Dict[Tuple[str, ...], List[str]] = {}
@@ -393,7 +393,9 @@ def _matching(
             values = selected.get(keys)  # type: ignore[assignment]
             if values is None:
                 values = selected[keys] = [
-                    v for v in (data.get(k) for k in keys) if isinstance(v, str)
+                    composed(v)
+                    for v in (data.get(k) for k in keys)
+                    if isinstance(v, str)
                 ]
         if not values:
             continue
