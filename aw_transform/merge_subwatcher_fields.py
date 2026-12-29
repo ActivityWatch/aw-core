@@ -1,6 +1,8 @@
 import logging
+from bisect import bisect_left, bisect_right
 from copy import deepcopy
 from datetime import timedelta
+from itertools import accumulate
 from typing import List, Optional, Tuple
 
 from aw_core.models import Event
@@ -106,8 +108,15 @@ def merge_subwatcher_fields(
     if not subwatcher_events or not keys:
         return [_copy_event(e) for e in base_events]
 
-    # Build a sorted copy so we can do a linear scan
-    sub_sorted = sorted(subwatcher_events, key=lambda e: e.timestamp)
+    # Sorted, so that each base event only has to look at the subs around it
+    subs = [
+        (sub, _get_event_period(sub))
+        for sub in sorted(subwatcher_events, key=lambda e: e.timestamp)
+    ]
+    sub_starts = [period.start for _, period in subs]
+    # The latest end up to each sub. Unlike the ends themselves these never go
+    # down, also when a long sub covers several later ones.
+    latest_ends = list(accumulate((period.end for _, period in subs), max))
 
     result: List[Event] = []
     for base in base_events:
@@ -116,11 +125,11 @@ def merge_subwatcher_fields(
         overlapping: List[Tuple[Event, Timeslot]] = []
         boundaries = {base_period.start, base_period.end}
 
-        for sub in sub_sorted:
-            sub_period = _get_event_period(sub)
-            # Once sub starts after base ends we can stop
-            if sub_period.start >= base_period.end and not base_is_instant:
-                break
+        # Leave out the subs that all ended before base starts, and those that
+        # start after it ends. An instant is also covered by a sub starting there.
+        first = bisect_right(latest_ends, base_period.start)
+        bisect_end = bisect_right if base_is_instant else bisect_left
+        for sub, sub_period in subs[first : bisect_end(sub_starts, base_period.end)]:
             # Skip sub events that end before base starts
             if sub_period.end <= base_period.start:
                 continue
