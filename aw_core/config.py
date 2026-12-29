@@ -56,6 +56,18 @@ def _comment_out_toml(s: str):
     )
 
 
+def _read_toml_file(path: str) -> str:
+    # TOML is UTF-8, but open() uses the system's encoding by default, which on
+    # Windows is another one. "-sig" skips the mark that Notepad may put in front.
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return f.read()
+    except UnicodeDecodeError:
+        # Saved in the system's encoding, which was read correctly until now
+        with open(path) as f:
+            return f.read()
+
+
 def _sets_nothing(config: Mapping) -> bool:
     return all(isinstance(v, Mapping) and _sets_nothing(v) for v in config.values())
 
@@ -72,15 +84,14 @@ def _add_how_to_change(path: str, config: str) -> None:
         if not old.st_mode & stat.S_IWUSR:
             return
         fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
-        with open(fd, "w") as f:
+        with open(fd, "w", encoding="utf-8") as f:
             # Older versions wrote "## api_key": without one # it was still a comment
             f.write(_HOW_TO_CHANGE + re.sub(r"^##", "#", config, flags=re.MULTILINE))
         new = os.stat(tmp_path)
         if (new.st_uid, new.st_gid) != (old.st_uid, old.st_gid):
             return  # e.g. run with sudo: the user could no longer save the file
         shutil.copymode(path, tmp_path)
-        with open(path) as f:
-            unchanged = f.read() == config
+        unchanged = _read_toml_file(path) == config
         if unchanged:  # else somebody saved a setting since we read the file
             os.replace(tmp_path, path)
     except OSError as e:
@@ -103,8 +114,7 @@ def load_config_toml(
 
     # Override defaults from existing config file
     if os.path.isfile(config_file_path):
-        with open(config_file_path) as f:
-            config = f.read()
+        config = _read_toml_file(config_file_path)
         config_toml = tomlkit.parse(config)
         if (
             config.strip()
@@ -114,7 +124,7 @@ def load_config_toml(
             _add_how_to_change(config_file_path, config)
     else:
         # If file doesn't exist, write with commented-out default config
-        with open(config_file_path, "w") as f:
+        with open(config_file_path, "w", encoding="utf-8") as f:
             f.write(_HOW_TO_CHANGE + _comment_out_toml(default_config))
         config_toml = dict()
 
@@ -130,7 +140,7 @@ def save_config_toml(appname: str, config: str) -> None:
     config_dir = dirs.get_config_dir(appname)
     config_file_path = os.path.join(config_dir, f"{appname}.toml")
 
-    with open(config_file_path, "w") as f:
+    with open(config_file_path, "w", encoding="utf-8") as f:
         f.write(config)
 
 

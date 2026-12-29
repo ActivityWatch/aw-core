@@ -76,6 +76,52 @@ somevalue = 1000.1"""
     assert config[section]["somevalue"] == 1000.1
 
 
+@pytest.mark.parametrize("start", [b"", b"\xef\xbb\xbf"], ids=["plain", "with BOM"])
+def test_config_is_read_as_utf8(start):
+    # Without encoding= this fails on Windows, and with a BOM everywhere
+    content = '[section]\nsomestring = "Économie & Hälsa"'.encode()
+    (Path(config_dir) / f"{appname}.toml").write_bytes(start + content)
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somestring"] == "Économie & Hälsa"
+
+
+def test_config_is_written_as_utf8():
+    save_config_toml(appname, '[section]\nsomestring = "Économie"')
+    saved = (Path(config_dir) / f"{appname}.toml").read_bytes()
+    assert "Économie".encode() in saved
+
+
+def test_missing_config_is_written_as_utf8():
+    path = Path(config_dir) / f"{appname}.toml"
+    assert not path.exists()
+    defaults = '[section]\nsomestring = "Économie & Hälsa"'
+
+    config = load_config_toml(appname, defaults)
+
+    assert config[section]["somestring"] == "Économie & Hälsa"
+    assert (
+        path.read_bytes()
+        .replace(b"\r\n", b"\n")
+        .endswith('[section]\n#somestring = "Économie & Hälsa"'.encode())
+    )
+    assert (
+        load_config_toml(appname, defaults)[section]["somestring"] == "Économie & Hälsa"
+    )
+
+
+def test_config_in_the_system_encoding_still_loads(monkeypatch):
+    # An older editor on Windows may have saved the file as cp1252
+    path = Path(config_dir) / f"{appname}.toml"
+    path.write_bytes('[section]\nsomestring = "Économie"'.encode("cp1252"))
+
+    def windows_open(file, mode="r", encoding="cp1252"):
+        return open(file, mode, encoding=encoding)
+
+    monkeypatch.setattr("aw_core.config.open", windows_open, raising=False)
+    config = load_config_toml(appname, default_config_str)
+    assert config[section]["somestring"] == "Économie"
+
+
 def config_file() -> Path:
     return Path(config_dir) / f"{appname}.toml"
 
@@ -125,6 +171,18 @@ def test_old_file_loses_the_second_hash():
     # Doing what the explanation says works
     config_file().write_text(text.replace('# api_key = ""', 'api_key = "x"'))
     assert load_config_toml(appname, "")["section"]["api_key"] == "x"
+
+
+def test_explanation_goes_before_the_mark_and_in_utf8():
+    # A BOM'd file that sets nothing: the mark must not end up in the middle,
+    # and an accent in a comment must survive being rewritten on Windows
+    old = '[section]\n#somestring = "Économie"\n'
+    config_file().write_bytes(b"\xef\xbb\xbf" + old.encode())
+    load_config_toml(appname, default_config_str)
+    saved = config_file().read_bytes().replace(b"\r\n", b"\n")
+    assert b"remove the #" in saved
+    assert b"\xef\xbb\xbf" not in saved
+    assert saved.endswith(old.encode())
 
 
 @pytest.mark.parametrize("text", ["", "[section]\nsomevalue = 600\n#other = 1\n"])
