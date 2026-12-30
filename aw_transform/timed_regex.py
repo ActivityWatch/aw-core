@@ -8,6 +8,7 @@ one such rule froze the whole server (ActivityWatch/activitywatch#1125).
 
 import logging
 import re
+import unicodedata
 from typing import Any, Callable, List
 
 import regex
@@ -23,6 +24,16 @@ MAX_TIMEOUTS = 3
 SHORT_TIMEOUT_SECONDS = 0.01
 
 
+def composed(text: str) -> str:
+    """The text with each accented letter as one character (Unicode NFC).
+
+    macOS stores "é" or "ガ" in file names, and so in window titles, as a letter and a
+    separate mark, while a keyboard types one character. They look the same, so a rule has
+    to match both: patterns and the values they are searched in are both composed.
+    """
+    return unicodedata.normalize("NFC", text)
+
+
 def _cant_run_away(pattern: str) -> bool:
     """Without a group and with at most one repeat there is only one way to split a text.
 
@@ -36,6 +47,7 @@ class TimedPattern:
     """A compiled pattern whose search counts as "no match" when it takes too long.
 
     ``search`` returns a match, None for no match, or False if it took too long.
+    The pattern is composed, so the value to search in has to be, too: see :func:`composed`.
     Raises ``re.error`` for an invalid pattern, like ``re.compile``.
     """
 
@@ -43,7 +55,14 @@ class TimedPattern:
 
     def __init__(self, pattern: str, ignore_case: bool = False) -> None:
         # re decides what is valid, so rules and their error messages stay the same.
-        compiled = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            compiled = re.compile(composed(pattern), flags)
+            pattern = composed(pattern)
+        except re.error:
+            # Composing can break a pattern: the ends of the range [\uf900-\ufa6d] trade
+            # places. Then it is used as written.
+            compiled = re.compile(pattern, flags)
         self.pattern = pattern
         if _cant_run_away(pattern):
             self.search = compiled.search
