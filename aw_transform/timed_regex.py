@@ -34,6 +34,31 @@ def composed(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+# Spaces that look like the one on the keyboard: "105\u00a0x\u00a0148\u00a0mm"
+_SPACES = "\u00a0\u1680\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
+# Characters nobody sees: "Microsoft\u200b Edge", "\u200eWhatsApp" on a Mac. The joiners
+# U+200C and U+200D are not among them, they change how the letters around them look.
+_INVISIBLE = "\u00ad\u061c\u200b\u200e\u200f\u2060\ufeff" + "".join(
+    map(chr, [*range(0x202A, 0x202F), *range(0x2066, 0x206A)])
+)
+_AS_TYPED = str.maketrans(_SPACES, " " * len(_SPACES), _INVISIBLE)
+
+
+def forms(text: str) -> List[str]:
+    """The forms of a value in which a rule may match it.
+
+    The first is the composed text. If it has other spaces than the one on the keyboard,
+    or invisible characters, the second is the text as somebody would type it. The first
+    stays, so that a rule that names such a character (``\\xa0``, or "." for an invisible
+    one) keeps matching.
+    """
+    if text.isascii():
+        return [text]
+    text = composed(text)
+    typed = text.translate(_AS_TYPED)
+    return [text] if typed == text else [text, typed]
+
+
 def _cant_run_away(pattern: str) -> bool:
     """Without a group and with at most one repeat there is only one way to split a text.
 
@@ -47,7 +72,7 @@ class TimedPattern:
     """A compiled pattern whose search counts as "no match" when it takes too long.
 
     ``search`` returns a match, None for no match, or False if it took too long.
-    The pattern is composed, so the value to search in has to be, too: see :func:`composed`.
+    The pattern is composed, so the value to search in has to be, too: see :func:`forms`.
     Raises ``re.error`` for an invalid pattern, like ``re.compile``.
     """
 

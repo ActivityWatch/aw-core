@@ -8,7 +8,7 @@ import re
 from aw_core import Event
 from aw_core.cache import LRUCache
 
-from .timed_regex import TimedPattern, any_may_match, composed
+from .timed_regex import TimedPattern, any_may_match, forms
 
 
 logger = logging.getLogger(__name__)
@@ -132,7 +132,7 @@ class Rule:
             values = list(e.data.values())
         if self.regex:
             for val in values:
-                if isinstance(val, str) and self.regex.search(composed(val)):
+                if isinstance(val, str) and any(map(self.regex.search, forms(val))):
                     return True
         return False
 
@@ -148,7 +148,14 @@ def _fields_match(
     result: Optional[bool] = True
     for key, pattern in fields.items():
         val = data.get(key)
-        matched = pattern.search(composed(val)) if isinstance(val, str) else None
+        matched = None
+        for form in forms(val) if isinstance(val, str) else ():
+            found = pattern.search(form)
+            if found:
+                matched = True
+                break
+            if found is False:
+                matched = False
         if matched is False:
             result = False
         elif not matched:
@@ -377,7 +384,7 @@ def _matching(
     prefilter (C substring scan for literal batches, or uniform-flag combined
     regex otherwise) so non-matching batches are skipped in one pass.
     """
-    all_values = [composed(v) for v in data.values() if isinstance(v, str)]
+    all_values = [f for v in data.values() if isinstance(v, str) for f in forms(v)]
     all_joined: Optional[str] = None
     all_joined_lower: Optional[str] = None
     selected: Dict[Tuple[str, ...], List[str]] = {}
@@ -393,9 +400,10 @@ def _matching(
             values = selected.get(keys)  # type: ignore[assignment]
             if values is None:
                 values = selected[keys] = [
-                    composed(v)
+                    f
                     for v in (data.get(k) for k in keys)
                     if isinstance(v, str)
+                    for f in forms(v)
                 ]
         if not values:
             continue

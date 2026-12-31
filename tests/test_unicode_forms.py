@@ -3,6 +3,7 @@
 macOS stores file names decomposed ("ガ" as "カ" and a mark), a keyboard types "ガ".
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from unicodedata import normalize
 
@@ -86,3 +87,70 @@ def test_rule_that_composing_would_break_is_used_as_written(ignore_case):
         event = categorize([_event(title)], [*others, (["Work"], rule)])[0]
         assert event.data["$category"] == [category]
     assert len(filter_keyvals_regex([_event("報告書")], "title", KANJI)) == 1
+
+
+# (what the title has, a rule that somebody types): the same on the screen
+LOOKALIKES = [
+    ("Tarjeta (105\u00a0x\u00a0148\u00a0mm)", r"Tarjeta \(105 x 148 mm\)"),
+    ("Prix : 1\u202f000 €", "1 000 €"),
+    ("Docs - Work - Microsoft\u200b Edge", "Microsoft Edge"),
+    ("\u200eWhatsApp", "^WhatsApp$"),
+]
+
+
+@pytest.mark.parametrize("title, pattern", LOOKALIKES)
+@pytest.mark.parametrize(
+    "as_rule",
+    [
+        lambda p: {"regex": p},
+        lambda p: {"regex": p, "select_keys": ["title"]},
+        lambda p: {"regex": p, "ignore_case": True},
+        lambda p: {"fields": {"app": "Excel", "title": p}},
+    ],
+    ids=["regex", "select_keys", "ignore_case", "fields"],
+)
+def test_rule_matches_a_title_with_other_spaces_or_invisible_characters(
+    title, pattern, as_rule
+):
+    spec = as_rule(pattern)
+    rule = Rule(spec)
+    assert rule.match(_event(title))
+    # Four and more rules with the same options are searched together first.
+    options = {k: v for k, v in spec.items() if k in ("ignore_case", "select_keys")}
+    others = [
+        ([f"other{i}"], Rule({"regex": f"other{i}", **options})) for i in range(4)
+    ]
+    event = categorize([_event(title)], [*others, (["Work"], rule)])[0]
+    assert event.data["$category"] == ["Work"]
+    assert event.data["title"] == title  # recorded data stays as it is
+    assert filter_keyvals_regex([_event(title)], "title", pattern)
+
+
+@pytest.mark.parametrize(
+    "title, pattern",
+    [
+        ("105\u00a0x", r"105\xa0x"),
+        ("105\u00a0x", "105\u00a0x"),  # copied from the title
+        ("Microsoft\u200b Edge", "Microsoft. Edge"),
+        ("Microsoft\u200b Edge", "Microsoft\u200b Edge"),
+        ("\u200eWhatsApp", "^.WhatsApp$"),
+    ],
+)
+def test_rule_that_names_such_a_character_keeps_matching(title, pattern):
+    assert Rule({"regex": pattern}).match(_event(title))
+    assert Rule({"fields": {"title": pattern}}).match(_event(title))
+    assert filter_keyvals_regex([_event(title)], "title", pattern)
+
+
+def test_a_fields_rule_stops_at_the_first_form_that_matches():
+    # In the form without U+00A0 this pattern runs into the time limit
+    rule = Rule({"fields": {"title": r"^(?=.*\xa0)|^(?:a|a)+$"}})
+    started = time.monotonic()
+    assert rule.match(_event("a" * 40 + "!\u00a0"))
+    assert time.monotonic() - started < 0.5
+
+
+def test_a_space_is_still_needed_where_the_rule_has_one():
+    assert not Rule({"regex": "Microsoft Edge"}).match(_event("Microsoft\u200bEdge"))
+    # Joiners change how the letters around them look
+    assert not Rule({"regex": "میخواهم"}).match(_event("می\u200cخواهم"))
