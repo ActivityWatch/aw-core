@@ -55,7 +55,7 @@ def forms(text: str) -> List[str]:
     if text.isascii():
         return [text]
     text = composed(text)
-    typed = text.translate(_AS_TYPED)
+    typed = composed(text.translate(_AS_TYPED))
     return [text] if typed == text else [text, typed]
 
 

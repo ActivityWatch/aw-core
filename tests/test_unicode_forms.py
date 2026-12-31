@@ -95,6 +95,7 @@ LOOKALIKES = [
     ("Prix : 1\u202f000 €", "1 000 €"),
     ("Docs - Work - Microsoft\u200b Edge", "Microsoft Edge"),
     ("\u200eWhatsApp", "^WhatsApp$"),
+    ("cafe\u200b\u0301", "^café$"),
 ]
 
 
