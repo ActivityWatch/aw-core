@@ -112,8 +112,11 @@ def test_replace_does_not_select_event_first(store, moved):
     assert updates == expected
 
 
-def test_extending_an_event_does_not_write_the_index(tmp_path):
+def test_extending_an_event_does_not_write_the_index(tmp_path, monkeypatch):
     """Every merged heartbeat does this, so it decides how much goes to the disk."""
+    monkeypatch.setattr(
+        "aw_datastore.storages.peewee.get_data_dir", lambda _: str(tmp_path)
+    )
     path = tmp_path / "test.db"
     store = Datastore(PeeweeStorage, testing=True, filepath=str(path))
     db = store.storage_strategy.db
