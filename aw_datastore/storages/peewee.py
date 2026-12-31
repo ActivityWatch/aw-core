@@ -546,14 +546,21 @@ class PeeweeStorage(AbstractStorage):
 
     def replace(self, bucket_id, event_id, event):
         self._raise_max_duration(bucket_id, event.duration.total_seconds())
+        values = {
+            "duration": event.duration.total_seconds(),
+            "datastr": json.dumps(event.data),
+        }
+        row = (EventModel.id == event_id) & (
+            EventModel.bucket == self.bucket_keys[bucket_id]
+        )
+        # A heartbeat that extends an event keeps its timestamp. Setting it anyway
+        # makes SQLite write the index again, which doubles what goes to the disk.
         updated = (
-            EventModel.update(
-                timestamp=event.timestamp,
-                duration=event.duration.total_seconds(),
-                datastr=json.dumps(event.data),
-            )
-            .where(EventModel.id == event_id)
-            .where(EventModel.bucket == self.bucket_keys[bucket_id])
+            EventModel.update(**values)
+            .where(row, EventModel.timestamp == event.timestamp)
+            .execute()
+            or EventModel.update(timestamp=event.timestamp, **values)
+            .where(row)
             .execute()
         )
         if updated:

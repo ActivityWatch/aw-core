@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 from aw_core.models import Event
 from aw_datastore import Datastore, get_storage_methods
+from aw_datastore.storages import PeeweeStorage
 
 
 @pytest.fixture(params=["memory", "peewee", "sqlite"])
@@ -90,7 +91,8 @@ def test_replace_is_bucket_scoped_and_reports_missing_events(store):
     assert a.get(1)[0].timestamp == replacement.timestamp
 
 
-def test_replace_does_not_select_event_first(store):
+@pytest.mark.parametrize("moved", [False, True])
+def test_replace_does_not_select_event_first(store, moved):
     if store.storage_strategy.sid == "memory":
         return
     bucket = create(store, "a")
@@ -100,11 +102,42 @@ def test_replace_does_not_select_event_first(store):
     statements = []
     conn.set_trace_callback(statements.append)
     try:
-        assert bucket.replace(original.id, event(1))
+        assert bucket.replace(original.id, event(1 if moved else 0, duration=5))
     finally:
         conn.set_trace_callback(None)
     assert not any(s.lstrip().upper().startswith("SELECT") for s in statements)
-    assert sum(s.lstrip().upper().startswith("UPDATE") for s in statements) == 1
+    # Peewee tries the usual case first, an event that stays where it is.
+    expected = 2 if moved and storage.sid == "peewee" else 1
+    updates = sum(s.lstrip().upper().startswith("UPDATE") for s in statements)
+    assert updates == expected
+
+
+def test_extending_an_event_does_not_write_the_index(tmp_path):
+    """Every merged heartbeat does this, so it decides how much goes to the disk."""
+    path = tmp_path / "test.db"
+    store = Datastore(PeeweeStorage, testing=True, filepath=str(path))
+    db = store.storage_strategy.db
+    try:
+        bucket = create(store, "a")
+        bucket.insert([event(i) for i in range(500)])
+        last = bucket.get(1)[0]
+
+        def pages_written(replacement):
+            db.execute_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            assert bucket.replace(last.id, replacement)
+            wal_header, frame_header = 32, 24
+            page = db.execute_sql("PRAGMA page_size").fetchone()[0]
+            wal = tmp_path / "test.db-wal"
+            return (wal.stat().st_size - wal_header) // (frame_header + page)
+
+        assert pages_written(event(499, duration=60)) == 1
+        assert bucket.get(1)[0].duration == timedelta(seconds=60)
+        # Moved to the front: the index has to follow.
+        assert pages_written(event(-1, duration=60)) > 1
+        assert bucket.get(1)[0].timestamp == event(498).timestamp
+        assert bucket.get()[-1].id == last.id
+    finally:
+        db.close()
 
 
 def test_iterator_preserves_event_data_order_and_duplicate_timestamps(store):
