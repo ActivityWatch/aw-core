@@ -19,7 +19,7 @@ from aw_datastore.storages.sqlite_recover import (
     _reconstruct_missing_buckets,
     is_sqlite_healthy,
     maybe_recover_malformed_sqlite,
-    sanitize_dump_sql,
+    sanitize_dump_lines,
 )
 
 
@@ -112,7 +112,7 @@ def test_counts_oserror_does_not_raise(tmp_path, monkeypatch):
     assert _counts(path) == ("n/a", "n/a")
 
 
-def test_sanitize_dump_sql_rewrites_rollback_and_drops_corruption_markers():
+def test_sanitize_dump_lines_rewrites_rollback_and_drops_corruption_markers():
     sql = (
         "PRAGMA foreign_keys=OFF;\n"
         "BEGIN TRANSACTION;\n"
@@ -122,7 +122,8 @@ def test_sanitize_dump_sql_rewrites_rollback_and_drops_corruption_markers():
         "INSERT INTO t VALUES('title with CORRUPTION ERROR in data');\n"
         "ROLLBACK; -- due to errors\n"
     )
-    out = sanitize_dump_sql(sql)
+    lines = sql.encode().splitlines(keepends=True)
+    out = b"".join(sanitize_dump_lines(lines)).decode()
     assert "/****** CORRUPTION ERROR *******/" not in out
     assert "ROLLBACK;" not in out
     assert "COMMIT;" in out
@@ -945,3 +946,307 @@ def test_is_sqlite_healthy_raises_when_locked(tmp_path):
             is_sqlite_healthy(path)
     finally:
         con.close()
+
+
+def _break_beyond_repair(path: str) -> None:
+    """Damage the schema page, so that no recovery can read anything."""
+    _damage(path, 100, b"\xff" * (_PAGE - 100))
+
+
+@pytest.mark.parametrize("wal", [b"", b"unreadable log"])
+def test_failed_starts_share_one_copy_of_the_damaged_file(tmp_path, monkeypatch, wal):
+    """Each start that could not recover used to add another full copy (#216)."""
+    from aw_datastore.storages import sqlite_recover
+
+    # .recover finds something in any file.
+    monkeypatch.setattr(sqlite_recover, "_has_dbpage", lambda _: False)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path)
+    _break_beyond_repair(path)
+    if wal:
+        with open(path + "-wal", "wb") as fh:
+            fh.write(wal)
+    for _ in range(3):
+        with pytest.raises(SqliteRecoverError):
+            maybe_recover_malformed_sqlite(path)
+    (copy,) = _corrupt_sidecars(path)
+
+    # Something else in the file: that has to be kept too.
+    _damage(path, _PAGE + 10, b"changed")
+    with pytest.raises(SqliteRecoverError):
+        maybe_recover_malformed_sqlite(path)
+    assert len(_corrupt_sidecars(path)) == 2
+    assert copy in _corrupt_sidecars(path)
+
+
+def test_row_copy_replaces_a_recover_result_with_fewer_events(tmp_path, monkeypatch):
+    from aw_datastore.storages import sqlite_recover
+
+    poor = str(tmp_path / "poor.db")
+    _seed_peewee_db(poor, n_events=5)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    _damage(path, _event_leaves(path)[3] * _PAGE, b"\xff" * 64)
+
+    def fake_recover(_bin, _src, dest):
+        shutil.copy(poor, dest)
+        return True
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: "sqlite3")
+    monkeypatch.setattr(sqlite_recover, "_has_dbpage", lambda _: True)
+    monkeypatch.setattr(sqlite_recover, "_recover_with_dbpage", fake_recover)
+    assert _recovered_events(path) > 1900
+
+
+def test_says_so_when_no_event_could_be_read(tmp_path, monkeypatch, caplog):
+    """The server has to start, but must not call that a success only (#217)."""
+    from aw_datastore.storages import sqlite_recover
+
+    monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=200)
+    for leaf in _event_leaves(path):
+        _damage(path, leaf * _PAGE, b"\xff" * _PAGE)
+    assert _recovered_events(path) == 0
+    (copy,) = _corrupt_sidecars(path)
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert copy in errors[0]
+
+
+def test_damaged_bucket_rows_do_not_break_the_bucket_list(tmp_path):
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=5)
+    con = sqlite3.connect(path)
+    con.execute(
+        "INSERT INTO bucketmodel SELECT 2, CAST(x'61ff' AS TEXT), 'no date', "
+        "CAST(x'62ff' AS TEXT), type, client, hostname, '{' FROM bucketmodel"
+    )
+    # Its id is the same as the one above once that is repaired.
+    con.execute(
+        "INSERT INTO bucketmodel SELECT 3, 'a\ufffd', created, "
+        "name, type, client, hostname, NULL FROM bucketmodel WHERE key = 1"
+    )
+    before = con.execute("SELECT * FROM bucketmodel WHERE key IN (1, 3)").fetchall()
+    con.commit()
+    con.close()
+    sqlite_recover._repair_buckets(path)
+    con = sqlite3.connect(path)
+    assert (
+        before
+        == con.execute("SELECT * FROM bucketmodel WHERE key IN (1, 3)").fetchall()
+    )
+    con.close()
+    store = PeeweeStorage(testing=True, filepath=path)
+    try:
+        buckets = store.buckets()
+    finally:
+        _db.close()
+    assert set(buckets) == {"aw-watcher-window", "a\ufffd", "recovered-2"}
+    assert buckets["recovered-2"]["name"] == "b\ufffd"
+    assert buckets["recovered-2"]["data"] == {}
+
+
+@_needs_cli
+def test_dump_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=5)
+    monkeypatch.setattr(sqlite_recover, "RECOVER_TIMEOUT_SEC", 0)
+    # The dump never gets to its end by itself.
+    monkeypatch.setattr(
+        sqlite_recover, "sanitize_dump_lines", lambda lines: iter(lambda: b";\n", b"")
+    )
+    with pytest.raises(SqliteRecoverError, match="timed out"):
+        sqlite_recover._recover_with_dump("sqlite3", path, str(tmp_path / "out.db"))
+
+
+@_needs_cli
+@pytest.mark.parametrize("damaged", [False, True])
+def test_dump_finishing_at_timeout_keeps_completed_result(
+    tmp_path, monkeypatch, damaged
+):
+    """The deadline callback can run after both real sqlite3 processes exit."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    if damaged:
+        _damage(path, _event_leaves(path)[3] * _PAGE, b"\xff" * 64)
+
+    class DeadlineAfterWait:
+        def __init__(self, _seconds, callback):
+            self.callback = callback
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            # _recover_with_dump calls this just after waiting for both children.
+            self.callback()
+
+    monkeypatch.setattr(sqlite_recover.threading, "Timer", DeadlineAfterWait)
+    dest = str(tmp_path / "out.db")
+    assert sqlite_recover._recover_with_dump(shutil.which("sqlite3"), path, dest)
+    store = PeeweeStorage(testing=True, filepath=dest)
+    try:
+        events = store.get_events("aw-watcher-window", limit=-1)
+        assert len(events) > 0 if damaged else len(events) == 2000
+    finally:
+        _db.close()
+
+
+@_needs_cli
+@pytest.mark.parametrize("method", ["_recover_with_dump", "_recover_with_dbpage"])
+def test_cli_does_not_change_the_copy_of_the_original(tmp_path, method):
+    """The sqlite3 CLI merges a WAL into the file it reads, unless told not to."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE t(a)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.commit()
+    copy = _copy_aside(path)
+    con.close()
+
+    def content():
+        with open(copy, "rb") as db, open(copy + "-wal", "rb") as wal:
+            return db.read(), wal.read()
+
+    before = content()
+    out = str(tmp_path / "out.db")
+    done = getattr(sqlite_recover, method)(shutil.which("sqlite3"), copy, out)
+    assert content() == before
+    if done:  # .recover is missing from many builds
+        con = sqlite3.connect(out)
+        assert con.execute("SELECT a FROM t").fetchall() == [(1,)]
+        con.close()
+
+
+@_needs_cli
+def test_recover_with_invalid_utf8_gives_a_database_the_server_can_read(tmp_path):
+    """Runs the real .recover where the sqlite3 CLI has it, otherwise .dump."""
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=2000)
+    with open(path, "rb") as fh:
+        name_at = fh.read().index(b"currentwindow")
+    _damage(path, name_at, b"\xff\xfe")
+    leaves = _event_leaves(path)
+    _damage(path, leaves[5] * _PAGE, b"\xff" * 64)
+    _damage(path, leaves[8] * _PAGE + _PAGE - 30, b"\xff\xfe\x80\x80")
+    assert _recovered_events(path) > 1800
+    store = PeeweeStorage(testing=True, filepath=path)
+    try:
+        assert store.buckets()["aw-watcher-window"]["type"].endswith("rrentwindow")
+        assert len(store.get_events("aw-watcher-window", limit=-1)) > 1800
+    finally:
+        _db.close()
+
+
+@pytest.mark.parametrize("cli", [False, True])
+@pytest.mark.parametrize("scratch_full", [False, True])
+def test_hot_journal_recovery_preserves_original_and_reuses_it(
+    tmp_path, monkeypatch, cli, scratch_full
+):
+    """A crashed transaction must be rolled back only on a disposable copy."""
+    import sys
+    from pathlib import Path
+
+    from aw_datastore.storages import sqlite_recover
+
+    if cli and shutil.which("sqlite3") is None:
+        pytest.skip("needs the sqlite3 CLI")
+    if not cli:
+        monkeypatch.setattr(sqlite_recover, "_sqlite_bin", lambda: None)
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=200)
+    # Spill an uncommitted transaction to disk, then crash without close/rollback.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sqlite3, sys; "
+            "c = sqlite3.connect(sys.argv[1]); "
+            "c.execute('PRAGMA journal_mode=DELETE'); "
+            "c.execute('PRAGMA cache_size=1'); "
+            "c.execute('BEGIN IMMEDIATE'); "
+            "c.execute(\"UPDATE eventmodel SET datastr = ?\", ('x' * 20000,)); "
+            "os._exit(0)",
+            path,
+        ],
+        check=True,
+    )
+    before = [Path(path + suffix).read_bytes() for suffix in ("", "-journal")]
+    assert before[1][:8] == bytes.fromhex("d9d505f920a163d7")
+    copy = _copy_aside(path)
+    if scratch_full:
+        import errno
+
+        copy2 = shutil.copy2
+
+        def no_space_for_scratch(src, dest, *args, **kwargs):
+            if Path(dest).name == "source.db":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return copy2(src, dest, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copy2", no_space_for_scratch)
+        for _ in range(2):
+            with pytest.raises(SqliteRecoverError, match="No space left on device"):
+                maybe_recover_malformed_sqlite(path)
+            assert [Path(path + s).read_bytes() for s in ("", "-journal")] == before
+            assert [Path(copy + s).read_bytes() for s in ("", "-journal")] == before
+            assert _copy_aside(path) == copy
+            assert _corrupt_sidecars(path) == [copy]
+            assert not Path(path + ".recovered-tmp").exists()
+        return
+    for attempt in range(2):
+        dest = str(tmp_path / f"out-{attempt}.db")
+        assert sqlite_recover._try_recover(copy, dest)
+        assert [Path(copy + s).read_bytes() for s in ("", "-journal")] == before
+        assert _copy_aside(path) == copy
+        store = PeeweeStorage(testing=True, filepath=dest)
+        try:
+            assert store.get_eventcount("aw-watcher-window") == 200
+            assert len(store.get_events("aw-watcher-window", limit=-1)) == 200
+        finally:
+            _db.close()
+    assert len(_corrupt_sidecars(path)) == 1
+
+
+def test_bucket_repair_chooses_unused_fallback_id(tmp_path):
+    """Both the decoded ID and recovered-<key> can already belong to a bucket."""
+    from aw_datastore.storages import sqlite_recover
+
+    path = str(tmp_path / "a.db")
+    _seed_peewee_db(path, n_events=5)
+    con = sqlite3.connect(path)
+    # An unrelated repair before the collision must survive too.
+    con.execute("UPDATE bucketmodel SET datastr = '{' WHERE key = 1")
+    con.execute(
+        "INSERT INTO bucketmodel SELECT 2, CAST(x'61ff' AS TEXT), 'bad date', "
+        "CAST(x'62ff' AS TEXT), type, client, hostname, '{' "
+        "FROM bucketmodel WHERE key = 1"
+    )
+    for key, bucket_id in [(3, "a\ufffd"), (4, "recovered-2"), (5, "recovered-2-1")]:
+        con.execute(
+            "INSERT INTO bucketmodel SELECT ?, ?, created, name, type, client, "
+            "hostname, '{}' FROM bucketmodel WHERE key = 1",
+            (key, bucket_id),
+        )
+    con.commit()
+    con.close()
+    sqlite_recover._repair_buckets(path)
+    store = PeeweeStorage(testing=True, filepath=path)
+    try:
+        buckets = store.buckets()
+        assert len(buckets) == 5
+        assert buckets["recovered-2-2"]["name"] == "b\ufffd"
+        assert buckets["aw-watcher-window"]["data"] == {}
+        assert store.get_eventcount("aw-watcher-window") == 5
+    finally:
+        _db.close()

@@ -7,19 +7,22 @@ restored 148k events on a real corrupt ``peewee-sqlite.v2.db``).
 
 This module tries, in order:
 
-1. ``sqlite3 .recover`` when dbpage is available
-2. Otherwise both ``sqlite3 .bail off .dump`` (with ``ROLLBACK`` rewritten to
-   ``COMMIT``) and a pure-Python schema + row copy, keeping whichever has more
-   events. ``.dump`` drops everything between two damaged pages. Without the
-   sqlite3 CLI (Windows) only the row copy runs.
+1. ``sqlite3 .recover`` when dbpage is available, otherwise ``sqlite3 .bail off
+   .dump`` (with ``ROLLBACK`` rewritten to ``COMMIT``)
+2. A pure-Python schema + row copy, kept if it has more events than step 1:
+   ``.dump`` drops everything between two damaged pages. Without the sqlite3 CLI
+   (Windows) only the row copy runs.
 3. Reconstruct any ``eventmodel.bucket_id`` rows missing from ``bucketmodel``
 
-The original file is copied aside as ``<path>.corrupt-<UTC>`` before replacement.
+The original file is copied aside as ``<path>.corrupt-<UTC>`` before replacement,
+unless an earlier attempt already left an identical copy.
 Disable with ``AW_SQLITE_AUTO_RECOVER=0``.
 """
 
 from __future__ import annotations
 
+import filecmp
+import glob
 import json
 import logging
 import os
@@ -27,6 +30,9 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
+import threading
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 
 import iso8601
@@ -116,6 +122,7 @@ def maybe_recover_malformed_sqlite(path: str) -> str | None:
             raise SqliteRecoverError("recovery produced no database file")
         _drop_unreadable_events(tmp_dest)
         _reconstruct_missing_buckets(tmp_dest)
+        _repair_buckets(tmp_dest)
         if not is_sqlite_healthy(tmp_dest):
             raise SqliteRecoverError("recovered file still fails PRAGMA quick_check")
         _assert_recovered_schema(tmp_dest)
@@ -140,24 +147,31 @@ def maybe_recover_malformed_sqlite(path: str) -> str | None:
         bucket_count,
         sidecar,
     )
+    if event_count in ("0", "n/a"):
+        # Not an error: refusing the file would keep the server from starting.
+        logger.error(
+            "No events could be read from %s. Your history is not in the new "
+            "database; keep the original at %s if you want to try other tools.",
+            path,
+            sidecar,
+        )
     return sidecar
 
 
-def sanitize_dump_sql(sql: str) -> str:
-    """Turn a ``.dump`` of a corrupt DB into SQL that can be loaded."""
-    lines: list[str] = []
-    for line in sql.splitlines():
-        stripped = line.lstrip()
+def sanitize_dump_lines(lines: Iterable[bytes]) -> Iterator[bytes]:
+    """Turn the ``.dump`` of a corrupt DB into SQL that can be loaded."""
+    for line in lines:
         # sqlite3 .dump inserts `/****** CORRUPTION ERROR *******/` comments
         # on bad pages. Drop those comments only — a payload containing the
         # same words (window title, JSON) must still load.
-        if stripped.startswith("/*") and "CORRUPTION ERROR" in line:
+        if line.lstrip().startswith(b"/*") and b"CORRUPTION ERROR" in line:
             continue
-        if line.startswith("ROLLBACK;"):
-            lines.append("COMMIT;")
+        if line.startswith(b"ROLLBACK;"):
+            yield b"COMMIT;\n"
             continue
-        lines.append(line)
-    return "\n".join(lines) + "\n"
+        # Damaged text need not be valid UTF-8, and the server could not read
+        # such a row back, so replace the bad bytes here.
+        yield line.decode("utf-8", errors="replace").encode("utf-8")
 
 
 def _sqlite_bin() -> str | None:
@@ -182,16 +196,41 @@ def _has_dbpage(sqlite_bin: str) -> bool:
 
 
 def _try_recover(src: str, dest: str) -> bool:
+    if os.path.exists(src + "-journal"):
+        # A hot rollback journal needs a writable connection, even for a SELECT.
+        # Never apply it to the preserved original: that rewrites the database
+        # and deletes the journal, also preventing reuse on the next failed start.
+        # If the scratch copy cannot be made (e.g. disk full), leave recovery
+        # failed: neither a read-only row copy nor .dump can apply a hot journal,
+        # and opening the preserved source read-write would destroy that original.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as tmp:
+            scratch = os.path.join(tmp, "source.db")
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                if os.path.exists(src + suffix):
+                    shutil.copy2(src + suffix, scratch + suffix)
+            con = sqlite3.connect(scratch)
+            try:
+                con.execute("SELECT name FROM sqlite_master").fetchall()
+            except sqlite3.Error as exc:
+                logger.info(
+                    "Rollback before recovery could not read the schema: %s", exc
+                )
+            finally:
+                con.close()
+            return _recover_from_source(scratch, dest)
+    return _recover_from_source(src, dest)
+
+
+def _recover_from_source(src: str, dest: str) -> bool:
     sqlite_bin = _sqlite_bin()
     if sqlite_bin is not None:
-        if _has_dbpage(sqlite_bin) and _recover_with_dbpage(sqlite_bin, src, dest):
-            return True
-        try:
-            dumped = _recover_with_dump(sqlite_bin, src, dest)
-        except (SqliteRecoverError, OSError, ValueError) as exc:
-            logger.info("CLI dump recover failed, trying Python fallback: %s", exc)
-            dumped = False
-        if dumped:
+        done = _has_dbpage(sqlite_bin) and _recover_with_dbpage(sqlite_bin, src, dest)
+        if not done:
+            try:
+                done = _recover_with_dump(sqlite_bin, src, dest)
+            except (SqliteRecoverError, OSError, ValueError) as exc:
+                logger.info("CLI dump recover failed, trying Python fallback: %s", exc)
+        if done:
             _keep_python_copy_if_better(src, dest)
             return True
         _truncate(dest)
@@ -204,7 +243,7 @@ def _try_recover(src: str, dest: str) -> bool:
 
 
 def _keep_python_copy_if_better(src: str, dest: str) -> None:
-    """Replace the ``.dump`` result in ``dest`` if a row copy saves more events."""
+    """Replace the sqlite3 CLI result in ``dest`` if a row copy saves more events."""
     alt = dest + "-rows"
     _remove_if_exists(alt)
     try:
@@ -213,14 +252,14 @@ def _keep_python_copy_if_better(src: str, dest: str) -> None:
             dumped, copied = _usable(dest), _usable(alt)
             if copied > dumped:
                 logger.warning(
-                    "sqlite3 .dump salvaged %s events, row copy %s; using row copy",
+                    "sqlite3 CLI salvaged %s events, row copy %s; using row copy",
                     dumped[0],
                     copied[0],
                 )
                 os.replace(alt, dest)
     except OSError as exc:
-        # For example no disk space for a second copy: the dump is still usable.
-        logger.info("Python row copy not compared with the dump: %s", exc)
+        # For example no disk space for a second copy: the first one is still usable.
+        logger.info("Python row copy not compared with the sqlite3 CLI result: %s", exc)
     finally:
         _remove_if_exists(alt)
 
@@ -241,19 +280,31 @@ def _salvaged(path: str) -> tuple[int, int]:
     return events, buckets
 
 
+def _read_only(src: str) -> list[str]:
+    """Options that keep the sqlite3 CLI from changing the copy of the original.
+
+    It would otherwise merge the WAL into it. A rollback journal is the
+    exception: _try_recover uses a disposable source copy for that case, since
+    a read-only connection cannot apply it and could read nothing.
+    """
+    return [] if os.path.exists(src + "-journal") else ["-readonly"]
+
+
 def _recover_with_dbpage(sqlite_bin: str, src: str, dest: str) -> bool:
     dump = subprocess.Popen(
-        [sqlite_bin, src, ".recover"],
+        [sqlite_bin, *_read_only(src), src, ".recover"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     load = subprocess.Popen(
         [sqlite_bin, dest],
         stdin=dump.stdout,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if dump.stdout is not None:
         dump.stdout.close()
@@ -288,47 +339,88 @@ def _recover_with_dbpage(sqlite_bin: str, src: str, dest: str) -> bool:
 
 
 def _recover_with_dump(sqlite_bin: str, src: str, dest: str) -> bool:
-    try:
-        dump = subprocess.run(
-            [sqlite_bin, src, ".bail off", ".dump"],
-            capture_output=True,
-            # Damaged text need not be valid UTF-8, and the server could not
-            # read such a row back, so replace the bad bytes here.
-            encoding="utf-8",
-            errors="replace",
-            timeout=RECOVER_TIMEOUT_SEC,
+    # Line by line: the SQL of a large database takes several times its size in
+    # memory. Error output goes to files, so that a full pipe cannot block.
+    has_schema = False
+    with tempfile.TemporaryFile() as dump_err, tempfile.TemporaryFile() as load_err:
+        dump = subprocess.Popen(
+            [sqlite_bin, *_read_only(src), src, ".bail off", ".dump"],
+            stdout=subprocess.PIPE,
+            stderr=dump_err,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise SqliteRecoverError("sqlite3 .dump timed out") from exc
-    sql = sanitize_dump_sql(dump.stdout or "")
-    if "CREATE TABLE" not in sql:
-        raise SqliteRecoverError(
-            "sqlite3 .dump produced no schema: " + (dump.stderr or "").strip()[:300]
-        )
-    try:
-        load = subprocess.run(
-            [sqlite_bin, dest],
-            input=sql,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=RECOVER_TIMEOUT_SEC,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise SqliteRecoverError("sqlite3 dump load timed out") from exc
-    if load.returncode != 0:
-        raise SqliteRecoverError(
-            f"sqlite3 dump load failed (rc={load.returncode}): "
-            + (load.stderr or "").strip()[:300]
-        )
-    if dump.returncode not in (0, 1):
-        # rc=1 is common on corrupt dumps; rc=0 also happens with .bail off.
-        logger.info(
-            "sqlite3 .dump rc=%s stderr=%s",
-            dump.returncode,
-            (dump.stderr or "").strip()[:200],
-        )
+        try:
+            load = subprocess.Popen(
+                [sqlite_bin, dest],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=load_err,
+            )
+        except OSError:
+            _stop(dump)
+            raise
+        assert dump.stdout is not None and load.stdin is not None
+        timed_out = threading.Event()
+
+        def expire() -> None:
+            # cancel() can race the callback after both waits have completed.
+            if dump.poll() is not None and load.poll() is not None:
+                return
+            timed_out.set()
+            dump.kill()
+            load.kill()
+
+        timer = threading.Timer(RECOVER_TIMEOUT_SEC, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            try:
+                for line in sanitize_dump_lines(dump.stdout):
+                    has_schema = has_schema or b"CREATE TABLE" in line
+                    load.stdin.write(line)
+                load.stdin.close()
+            except OSError as exc:
+                # The loader ended early. Its exit code and message say why.
+                logger.info("sqlite3 dump load stopped reading: %s", exc)
+                dump.kill()
+            load_rc, dump_rc = load.wait(), dump.wait()
+        finally:
+            timer.cancel()
+            _stop(dump)
+            _stop(load)
+        if timed_out.is_set():
+            raise SqliteRecoverError("sqlite3 .dump or loading it timed out")
+        if not has_schema:
+            raise SqliteRecoverError(
+                "sqlite3 .dump produced no schema: " + _first_output(dump_err)
+            )
+        if load_rc != 0:
+            raise SqliteRecoverError(
+                f"sqlite3 dump load failed (rc={load_rc}): " + _first_output(load_err)
+            )
+        if dump_rc not in (0, 1):
+            # rc=1 is common on corrupt dumps; rc=0 also happens with .bail off.
+            logger.info(
+                "sqlite3 .dump rc=%s stderr=%s", dump_rc, _first_output(dump_err)
+            )
     return os.path.exists(dest) and os.path.getsize(dest) > 0
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    """Make sure ``proc`` has ended and its pipes are closed."""
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    for pipe in (proc.stdin, proc.stdout):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:  # unwritten input for a process that is gone
+                pass
+
+
+def _first_output(fh) -> str:
+    fh.seek(0)
+    return fh.read(300).decode("utf-8", errors="replace").strip()
 
 
 def _drop_unreadable_events(path: str) -> None:
@@ -465,10 +557,12 @@ def _copy_table_rows(src: str, dest_con: sqlite3.Connection, table: str) -> int:
             f"INSERT OR IGNORE INTO {ident} ({col_list}) VALUES ({placeholders})"
         )
         try:
-            rows = src_con.execute(f"SELECT {col_list} FROM {ident}").fetchall()
-            dest_con.executemany(insert_sql, rows)
+            before = dest_con.total_changes
+            dest_con.executemany(
+                insert_sql, src_con.execute(f"SELECT {col_list} FROM {ident}")
+            )
             dest_con.commit()
-            return len(rows)
+            return dest_con.total_changes - before
         except sqlite3.Error:
             dest_con.rollback()
     finally:
@@ -723,6 +817,60 @@ def _reconstruct_missing_buckets(path: str) -> int:
         con.close()
 
 
+def _repair_buckets(path: str) -> None:
+    """Make every bucket row readable for the server.
+
+    One that is not is enough for the list of buckets to fail.
+    """
+    con = sqlite3.connect(path)
+    try:
+        if "bucketmodel" not in _table_names(con):
+            return
+        con.text_factory = bytes  # damaged text need not be valid UTF-8
+        rows = con.execute(
+            'SELECT "key", id, created, name, type, client, hostname, datastr '
+            "FROM bucketmodel"
+        ).fetchall()
+        for key, *raw in rows:
+            values = [
+                v.decode("utf-8", errors="replace") if isinstance(v, bytes) else v
+                for v in raw
+            ]
+            try:
+                iso8601.parse_date(values[1])
+            except iso8601.ParseError:
+                values[1] = datetime.now(timezone.utc).isoformat()
+            try:
+                readable = not values[6] or isinstance(json.loads(values[6]), dict)
+            except (TypeError, ValueError):
+                readable = False
+            if not readable:
+                values[6] = "{}"
+            if [v.encode() if isinstance(v, str) else v for v in values] == raw:
+                continue
+            logger.warning("Repaired the damaged bucket %s", values[0])
+            update = (
+                "UPDATE bucketmodel SET id=?, created=?, name=?, type=?, client=?, "
+                'hostname=?, datastr=? WHERE "key"=?'
+            )
+            try:
+                con.execute(update, (*values, key))
+            except sqlite3.IntegrityError:  # another bucket has the repaired id
+                fallback = f"recovered-{key}"
+                n = 0
+                while con.execute(
+                    "SELECT 1 FROM bucketmodel WHERE id = ?", (fallback,)
+                ).fetchone():
+                    n += 1
+                    fallback = f"recovered-{key}-{n}"
+                con.execute(update, (fallback, *values[1:], key))
+        con.commit()
+    except sqlite3.Error as exc:
+        logger.warning("Could not check the buckets in %s: %s", path, exc)
+    finally:
+        con.close()
+
+
 def _assert_recovered_schema(path: str) -> None:
     """Refuse to install a recovered file whose salvaged events would be unreachable.
 
@@ -800,7 +948,35 @@ def _unique_path(prefix: str) -> str:
         return candidate
 
 
+def _existing_copy(path: str) -> str | None:
+    """An earlier ``.corrupt-*`` copy of exactly this database, if there is one."""
+    for copy in sorted(glob.glob(glob.escape(path) + ".corrupt-*")):
+        if copy.endswith(("-wal", "-shm", "-journal")):
+            continue
+        try:
+            if all(
+                _same_content(path + suffix, copy + suffix)
+                for suffix in ("", "-wal", "-journal")
+            ):
+                return copy
+        except OSError as exc:
+            logger.info("Could not compare %s with %s: %s", path, copy, exc)
+    return None
+
+
+def _same_content(a: str, b: str) -> bool:
+    """True if both files have the same bytes. A missing file counts as empty."""
+    sizes = [os.path.getsize(p) if os.path.exists(p) else 0 for p in (a, b)]
+    if sizes[0] != sizes[1]:
+        return False
+    return sizes[0] == 0 or filecmp.cmp(a, b, shallow=False)
+
+
 def _copy_aside(path: str) -> str:
+    # Without this, every start that fails to recover adds another full copy.
+    existing = _existing_copy(path)
+    if existing is not None:
+        return existing
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     sidecar = _unique_path(f"{path}.corrupt-{ts}")
     shutil.copy2(path, sidecar)
