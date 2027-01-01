@@ -154,14 +154,17 @@ def q2_typecheck(f):
 def q2_find_bucket(
     datastore: Datastore, filter_str: str, hostname: Optional[str] = None
 ):
-    """Find bucket by using a filter_str (to avoid hardcoding bucket names)"""
-    for bucket in datastore.buckets():
+    """
+    Find bucket by using a filter_str (to avoid hardcoding bucket names)
+
+    A bucket with exactly that name wins over one that only contains it, as in
+    aw-server-rust: one computer can have both "..._mac" and "..._mac.local".
+    """
+    buckets = datastore.buckets()
+    # sorted() is stable: exact match first, the others keep their order
+    for bucket in sorted(buckets, key=lambda bucket: bucket != filter_str):
         if filter_str in bucket:
-            bucket_metadata = datastore[bucket].metadata()
-            if hostname:
-                if bucket_metadata["hostname"] == hostname:
-                    return bucket
-            else:
+            if not hostname or buckets[bucket]["hostname"] == hostname:
                 return bucket
     raise QueryFunctionException(
         f"Unable to find bucket matching '{filter_str}' (hostname filter set to '{hostname}')"

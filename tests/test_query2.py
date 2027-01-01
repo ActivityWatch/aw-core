@@ -1068,6 +1068,35 @@ def test_query2_fancy_query(datastore):
 
 
 @pytest.mark.parametrize("datastore", param_datastore_objects())
+def test_find_bucket_prefers_exact_name(datastore):
+    """A Mac's name can change between "mac" and "mac.local" with the network"""
+    now = datetime.now(timezone.utc)
+    hosts = {"watch_mac.local": "mac.local", "watch_mac": "mac", "watch_pc": "mac"}
+
+    def find(args):
+        return query("test", f"RETURN = find_bucket({args});", now, now, datastore)
+
+    try:
+        for bid, hostname in hosts.items():
+            datastore.create_bucket(
+                bucket_id=bid, type="test", client="test", hostname=hostname
+            )
+        assert find('"watch_mac"') == "watch_mac"
+        # Without an exact match, the first one that contains the text
+        assert find('"watch_"') == "watch_mac.local"
+        assert find('"mac.loc"') == "watch_mac.local"
+        # The hostname still decides, also against an exact name
+        assert find('"watch_mac", "mac.local"') == "watch_mac.local"
+        assert find('"watch_", "mac"') == "watch_mac"
+        with pytest.raises(QueryFunctionException):
+            find('"watch_mac", "other"')
+    finally:
+        for bid in hosts:
+            if bid in datastore.buckets():
+                datastore.delete_bucket(bid)
+
+
+@pytest.mark.parametrize("datastore", param_datastore_objects())
 def test_query2_query_categorize(datastore):
     bid = "test_bucket"
     qname = "test"
