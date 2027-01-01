@@ -5,11 +5,11 @@ from datetime import datetime, timedelta, timezone, tzinfo
 import iso8601
 import pytest
 from aw_core.models import Event
-from aw_datastore import get_storage_methods
+from aw_datastore import Datastore, get_storage_methods
 from aw_datastore.storages import PeeweeStorage, SqliteStorage
 
 from . import context  # noqa: F401
-from .utils import param_datastore_objects, param_testing_buckets_cm
+from .utils import TempTestBucket, param_datastore_objects, param_testing_buckets_cm
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -689,3 +689,106 @@ def test_get_eventcount(bucket_cm):
         )
         assert bucket.get_eventcount(endtime=now + timedelta(seconds=1)) == 5
         assert bucket.get_eventcount(starttime=now + timedelta(seconds=1)) == 1
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [
+        ("datastr", '{"title": "cut'),
+        ("timestamp", "not-a-time"),
+        ("timestamp", b"not text"),
+        ("timestamp", 9),
+        ("duration", 1e20),
+        ("duration", "nan"),
+        ("duration", "abc"),
+    ],
+)
+def test_one_unreadable_event_does_not_fail_the_others(caplog, column, value):
+    # The default testing database, like the other tests: peewee has one global
+    # connection, so opening another file would move theirs too
+    datastore = Datastore(PeeweeStorage, testing=True)
+    storage = datastore.storage_strategy
+    with TempTestBucket(datastore) as bucket:
+        bid = bucket.bucket_id
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        ids = [
+            bucket.insert(
+                Event(timestamp=base + timedelta(minutes=i), duration=10, data={"i": i})
+            ).id
+            for i in range(3)
+        ]
+        # The newest row, so that it is also the one a limit of 1 reads first
+        storage.db.execute_sql(
+            f"UPDATE eventmodel SET {column} = ? WHERE id = ?", (value, ids[2])
+        )
+
+        def read(events):
+            return [e.data["i"] for e in events]
+
+        assert read(storage.get_events(bid, -1)) == [1, 0]
+        assert read(storage.get_events(bid, 0)) == []
+        assert read(storage.get_events(bid, 1)) == [1]
+        assert read(storage.get_events(bid, 2)) == [1, 0]
+        assert read(storage.get_events(bid, 5)) == [1, 0]
+        assert read(storage.iter_events(bid)) == [1, 0]
+        # The newest readable event, which is what a limit of 1 returns
+        last_updated = storage.buckets_with_last_updated()[bid].get("last_updated")
+        if column == "datastr":
+            # The time of this row is real, only its data is damaged
+            assert last_updated == (base + timedelta(minutes=2, seconds=10)).isoformat()
+        else:
+            assert last_updated == (base + timedelta(minutes=1, seconds=10)).isoformat()
+        # Named once, although every read meets it
+        assert caplog.text.count(f"unreadable event {ids[2]} of bucket '{bid}'") == 1
+        # The lookback of a range comes from the longest duration in the bucket
+        storage._forget_max_duration(bid)
+        assert read(storage.get_events(bid, -1, starttime=base)) == [1, 0]
+
+        # What a heartbeat does: read the last event, then replace that one
+        last = storage.get_events(bid, 1)[0]
+        last.duration = timedelta(seconds=20)
+        storage.replace_last(bid, last)
+        assert last.id == ids[1]
+        after = storage.get_events(bid, -1)
+        assert [(e.id, e.duration.total_seconds()) for e in after] == [
+            (ids[1], 20),
+            (ids[0], 10),
+        ]
+
+        # Several in a row
+        storage.db.execute_sql(
+            f"UPDATE eventmodel SET {column} = ? WHERE id = ?", (value, ids[1])
+        )
+        assert read(storage.get_events(bid, 1)) == [0]
+
+
+def test_bucket_list_survives_an_event_that_ends_after_the_last_date():
+    datastore = Datastore(PeeweeStorage, testing=True)
+    storage = datastore.storage_strategy
+    with TempTestBucket(datastore) as bucket:
+        event_id = bucket.insert(Event(timestamp=now, duration=10)).id
+        storage.db.execute_sql(
+            "UPDATE eventmodel SET timestamp = ? WHERE id = ?",
+            ("9999-12-31T23:59:59+00:00", event_id),
+        )
+        listed = storage.buckets_with_last_updated()
+        assert "last_updated" not in listed[bucket.bucket_id]
+
+
+def test_bucket_list_survives_unreadable_latest_on_uncached_bucket():
+    datastore = Datastore(PeeweeStorage, testing=True)
+    storage = datastore.storage_strategy
+    with TempTestBucket(datastore) as bucket:
+        bid = bucket.bucket_id
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        bucket.insert(Event(timestamp=base, duration=10, data={"i": 0}))
+        bad_id = bucket.insert(
+            Event(timestamp=base + timedelta(minutes=1), duration=10, data={"i": 1})
+        ).id
+        storage.db.execute_sql(
+            "UPDATE eventmodel SET timestamp = ? WHERE id = ?", ("not-a-time", bad_id)
+        )
+        # Simulate a bucket created by another connection after this instance started
+        storage.bucket_keys.pop(bid, None)
+        listed = storage.buckets_with_last_updated()
+        assert listed[bid]["last_updated"] == (base + timedelta(seconds=10)).isoformat()
