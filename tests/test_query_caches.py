@@ -304,3 +304,14 @@ def test_memo_weight_counts_the_text_in_keys(monkeypatch):
 
     assert len(memo) == 4
     assert 8_000 < memo.weight <= 10_000
+
+
+def test_memo_accepts_non_string_field_names():
+    rules_key, compiled = compile_rules(
+        [[["Work"], {"type": "regex", "regex": "Code"}]]
+    )
+    event = Event(
+        timestamp=iso8601.parse_date("2026-01-01"), duration=1, data={1: "Code"}
+    )
+    categorize([event], compiled, rules_key=rules_key)
+    assert event.data["$category"] == ["Work"]

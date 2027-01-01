@@ -36,8 +36,8 @@ _category_memo = LRUCache(maxsize=200_000, max_weight=48_000_000)
 _tag_memo = LRUCache(maxsize=200_000, max_weight=48_000_000)
 
 
-def _memo_weight(key: Tuple[Tuple[str, str], ...]) -> int:
-    return _MEMO_ENTRY_OVERHEAD + sum(len(k) + len(v) for k, v in key)
+def _memo_weight(key: Tuple[Tuple[Any, str], ...]) -> int:
+    return _MEMO_ENTRY_OVERHEAD + sum(len(str(k)) + len(v) for k, v in key)
 
 
 def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
