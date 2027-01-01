@@ -113,6 +113,15 @@ class AbstractStorage(metaclass=ABCMeta):
     def delete(self, bucket_id: str, event_id: int) -> bool:
         raise NotImplementedError
 
+    def delete_many(self, bucket_id: str, event_ids: List[int]) -> List[Event]:
+        """Delete the events that have these ids and return them, in no given order."""
+        deleted: List[Event] = []
+        for event_id in dict.fromkeys(event_ids):
+            event = self.get_event(bucket_id, event_id)
+            if event and self.delete(bucket_id, event_id):
+                deleted.append(event)
+        return deleted
+
     @abstractmethod
     def replace(self, bucket_id: str, event_id: int, event: Event) -> bool:
         raise NotImplementedError
