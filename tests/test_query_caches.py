@@ -286,3 +286,21 @@ def test_memo_holds_more_than_50k_distinct_events(monkeypatch):
     # Entries are weighed in bytes, so the memo's memory is bounded.
     memo = classify._category_memo
     assert memo.weight > len(memo) * classify._MEMO_ENTRY_OVERHEAD
+
+
+def test_memo_weight_counts_the_text_in_keys(monkeypatch):
+    memo = LRUCache(maxsize=200_000, max_weight=10_000)
+    monkeypatch.setattr(classify, "_category_memo", memo)
+    rules_key, compiled = compile_rules(
+        [[["Work"], {"type": "regex", "regex": "Code"}]]
+    )
+    t = iso8601.parse_date("2026-01-01")
+
+    for i in range(10):
+        event = Event(
+            timestamp=t, duration=1, data={"app": "Code", "title": "t" * 2000 + str(i)}
+        )
+        categorize([event], compiled, rules_key=rules_key)
+
+    assert len(memo) == 4
+    assert 8_000 < memo.weight <= 10_000

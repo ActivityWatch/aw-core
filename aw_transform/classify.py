@@ -29,15 +29,15 @@ _plan_cache = LRUCache(maxsize=16)
 # memo evicts every entry before it is used again and never hits. The size is
 # bounded in bytes rather than entries, since keys carrying urls and long
 # titles are several times larger than plain app/title keys: an entry weighs
-# its key length plus ~200 bytes of overhead (measured ~220 bytes in total
-# for a 48-character key), and each memo is kept under ~48 MB.
+# its text length plus ~200 bytes of overhead, and each memo is capped at 48 MB
+# of that weight. It is an estimate: the real memory use can be about twice that.
 _MEMO_ENTRY_OVERHEAD = 200
 _category_memo = LRUCache(maxsize=200_000, max_weight=48_000_000)
 _tag_memo = LRUCache(maxsize=200_000, max_weight=48_000_000)
 
 
-def _memo_weight(key: str) -> int:
-    return len(key) + _MEMO_ENTRY_OVERHEAD
+def _memo_weight(key: Tuple[Tuple[str, str], ...]) -> int:
+    return _MEMO_ENTRY_OVERHEAD + sum(len(k) + len(v) for k, v in key)
 
 
 def _parse_optional_priority(rules: Dict[str, Any]) -> Optional[int]:
