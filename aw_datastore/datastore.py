@@ -204,6 +204,9 @@ Inserted: {oldest_event}"""
     def delete(self, event_id):
         return self.ds.storage_strategy.delete(self.bucket_id, event_id)
 
+    def delete_many(self, event_ids):
+        return self.ds.storage_strategy.delete_many(self.bucket_id, event_ids)
+
     def replace_last(self, event):
         return self.ds.storage_strategy.replace_last(self.bucket_id, event)
 

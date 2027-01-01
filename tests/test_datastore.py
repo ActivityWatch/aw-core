@@ -1,3 +1,4 @@
+import json
 import logging
 import random
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -5,11 +6,16 @@ from datetime import datetime, timedelta, timezone, tzinfo
 import iso8601
 import pytest
 from aw_core.models import Event
-from aw_datastore import get_storage_methods
+from aw_datastore import Datastore, get_storage_methods
 from aw_datastore.storages import PeeweeStorage, SqliteStorage
+from aw_datastore.storages.peewee import EventModel
 
 from . import context  # noqa: F401
-from .utils import param_datastore_objects, param_testing_buckets_cm
+from .utils import (
+    TempTestBucket,
+    param_datastore_objects,
+    param_testing_buckets_cm,
+)
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -188,6 +194,54 @@ def test_delete(bucket_cm):
 
         fetched_events = bucket.get(limit=-1)
         assert num_events - 1 == len(fetched_events)
+
+
+@pytest.mark.parametrize("bucket_cm", param_testing_buckets_cm())
+def test_delete_many(bucket_cm):
+    """Bulk delete returns exactly what it deleted, also past one chunk of ids"""
+    with bucket_cm as bucket:
+        bucket.insert(
+            [
+                Event(timestamp=now + i * td1s, duration=td1s, data={"i": i})
+                for i in range(1201)
+            ]
+        )
+        stored = {e.id: dict(e) for e in bucket.get(limit=-1)}
+        doomed = sorted(stored)[:1100]
+        unknown = max(stored) + 1000
+        ids = [*doomed, unknown, *doomed]
+
+        deleted = bucket.delete_many(ids)
+        assert len(deleted) == len(doomed)
+        assert {e.id: dict(e) for e in deleted} == {i: stored[i] for i in doomed}
+        assert {e.id for e in bucket.get(limit=-1)} == set(stored) - set(doomed)
+
+        assert bucket.delete_many(ids) == []
+        assert bucket.delete_many([]) == []
+
+
+@pytest.mark.parametrize("bucket_cm", param_testing_buckets_cm())
+def test_delete_many_other_bucket(bucket_cm):
+    with bucket_cm as bucket:
+        with TempTestBucket(bucket.ds) as other:
+            other.insert(Event(timestamp=now, duration=td1s))
+            [event] = other.get(limit=-1)
+
+            assert bucket.delete_many([event.id]) == []
+            assert other.get(limit=-1) == [event]
+
+
+def test_delete_many_damaged_row_deletes_nothing():
+    """An unreadable row in the second chunk also rolls back the first one"""
+    datastore = Datastore(storage_strategy=PeeweeStorage, testing=True)
+    with TempTestBucket(datastore) as bucket:
+        bucket.insert([Event(timestamp=now, duration=td1s) for _ in range(600)])
+        ids = [e.id for e in bucket.get(limit=-1)]
+        EventModel.update(datastr="{").where(EventModel.id == ids[550]).execute()
+
+        with pytest.raises(json.JSONDecodeError):
+            bucket.delete_many(ids)
+        assert bucket.get_eventcount() == 600
 
 
 @pytest.mark.parametrize("bucket_cm", param_testing_buckets_cm())

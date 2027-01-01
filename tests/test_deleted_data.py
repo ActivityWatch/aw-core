@@ -20,7 +20,7 @@ def _close(ds):
 
 
 @pytest.mark.parametrize("storage", [PeeweeStorage, SqliteStorage])
-@pytest.mark.parametrize("what", ["events", "bucket"])
+@pytest.mark.parametrize("what", ["events", "many", "bucket"])
 def test_deleted_titles_leave_the_file(tmp_path, storage, what):
     path = tmp_path / "events.db"
     ds = Datastore(storage, testing=True, filepath=str(path))
@@ -45,6 +45,9 @@ def test_deleted_titles_leave_the_file(tmp_path, storage, what):
     try:
         if what == "bucket":
             ds.delete_bucket("window")
+        elif what == "many":
+            ds["window"].delete_many([e.id for e in ds["window"].get(limit=-1)])
+            assert ds["window"].get(limit=-1) == []
         else:
             for event in ds["window"].get(limit=-1):
                 ds["window"].delete(event.id)

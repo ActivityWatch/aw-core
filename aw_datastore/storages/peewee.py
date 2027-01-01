@@ -544,6 +544,19 @@ class PeeweeStorage(AbstractStorage):
             .execute()
         )
 
+    def delete_many(self, bucket_id: str, event_ids: List[int]) -> List[Event]:
+        deleted: List[Event] = []
+        # It reads before it writes, so take the write lock up front, as inserts do.
+        with self.db.atomic("IMMEDIATE"):
+            for chunk in chunks(list(dict.fromkeys(event_ids)), 500):
+                matching = (EventModel.bucket == self.bucket_keys[bucket_id]) & (
+                    EventModel.id.in_(chunk)
+                )
+                rows = EventModel.select().where(matching)
+                deleted += [Event(**row.json()) for row in rows]
+                EventModel.delete().where(matching).execute()
+        return deleted
+
     def replace(self, bucket_id, event_id, event):
         self._raise_max_duration(bucket_id, event.duration.total_seconds())
         values = {
