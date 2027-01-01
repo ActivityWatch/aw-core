@@ -2,20 +2,26 @@
 Originally from aw-research
 """
 
-from copy import deepcopy
 from typing import List, Tuple, Optional
 from datetime import datetime, timedelta, timezone
 
 from aw_core import Event
+from aw_transform.merge_events_by_keys import _fast_copy_data
+
+
+def _copy_event(e: Event) -> Event:
+    return Event._from_trusted(
+        e["id"], e.timestamp, e.duration, _fast_copy_data(e.data)
+    )
 
 
 def _split_event(e: Event, dt: datetime) -> Tuple[Event, Optional[Event]]:
     if e.timestamp < dt < e.timestamp + e.duration:
-        e1 = deepcopy(e)
-        e2 = deepcopy(e)
-        e1.duration = dt - e.timestamp
-        e2.timestamp = dt
-        e2.duration = (e.timestamp + e.duration) - dt
+        end = e.timestamp + e.duration
+        e1 = Event._from_trusted(
+            e["id"], e.timestamp, dt - e.timestamp, _fast_copy_data(e.data)
+        )
+        e2 = Event._from_trusted(e["id"], dt, end - dt, _fast_copy_data(e.data))
         return (e1, e2)
     else:
         return (e, None)
@@ -44,8 +50,8 @@ def union_no_overlap(events1: List[Event], events2: List[Event]) -> List[Event]:
       events1  |  ----     ------   -- |
       result   | xxx--  xx ----xxx  -- |
     """
-    events1 = sorted(deepcopy(events1), key=lambda e: e.timestamp)
-    events2 = sorted(deepcopy(events2), key=lambda e: e.timestamp)
+    events1 = sorted((_copy_event(e) for e in events1), key=lambda e: e.timestamp)
+    events2 = sorted((_copy_event(e) for e in events2), key=lambda e: e.timestamp)
 
     # Same algorithm as aw-server-rust (ActivityWatch/aw-server-rust#674, #744).
     # Positions are compared directly rather than via interval intersection,

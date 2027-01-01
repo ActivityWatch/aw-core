@@ -5,6 +5,7 @@ Ported from aw-server-rust (ActivityWatch/aw-server-rust#674, #744).
 """
 
 import random
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import List, Tuple
 
@@ -226,6 +227,32 @@ def test_inputs_not_mutated():
     before = [(e.timestamp, e.duration) for e in events1 + events2]
     union_no_overlap(events1, events2)
     assert [(e.timestamp, e.duration) for e in events1 + events2] == before
+
+
+@pytest.mark.parametrize("extra", [{}, {"meta": {"k": "v"}}])
+def test_nested_data_not_shared(extra):
+    e1 = Event(
+        timestamp=NOW + 2 * SEC,
+        duration=1 * SEC,
+        data={"app": "a", "tags": ["x"], **deepcopy(extra)},
+    )
+    e2 = Event(
+        timestamp=NOW,
+        duration=10 * SEC,
+        data={"app": "b", "tags": ["y"], **deepcopy(extra)},
+    )
+
+    result = union_no_overlap([e1], [e2])
+
+    b_parts = [e for e in result if e.data["app"] == "b"]
+    assert len(b_parts) == 2
+
+    b_parts[0].data["tags"].append("mutated")
+    if extra:
+        b_parts[0].data["meta"]["k"] = "mutated"
+    expected = {"app": "b", "tags": ["y"], **extra}
+    assert b_parts[1].data == expected
+    assert e2.data == expected
 
 
 def test_random_inputs_keep_union_invariants():
