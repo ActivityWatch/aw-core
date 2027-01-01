@@ -228,6 +228,31 @@ def test_inputs_not_mutated():
     assert [(e.timestamp, e.duration) for e in events1 + events2] == before
 
 
+def test_nested_data_not_shared():
+    e1 = Event(
+        timestamp=NOW + 2 * SEC,
+        duration=1 * SEC,
+        data={"app": "a", "tags": ["x"], "meta": {"k": "v"}},
+    )
+    e2 = Event(
+        timestamp=NOW,
+        duration=10 * SEC,
+        data={"app": "b", "tags": ["y"], "meta": {"k": "v"}},
+    )
+
+    result = union_no_overlap([e1], [e2])
+
+    b_parts = [e for e in result if e.data["app"] == "b"]
+    assert len(b_parts) == 2
+
+    b_parts[0].data["tags"].append("mutated")
+    b_parts[0].data["meta"]["k"] = "mutated"
+    assert b_parts[1].data["tags"] == ["y"]
+    assert b_parts[1].data["meta"]["k"] == "v"
+    assert e2.data["tags"] == ["y"]
+    assert e2.data["meta"]["k"] == "v"
+
+
 def test_random_inputs_keep_union_invariants():
     rng = random.Random(0x2545F491)
     ms = timedelta(milliseconds=1)
