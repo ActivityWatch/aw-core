@@ -5,6 +5,7 @@ Ported from aw-server-rust (ActivityWatch/aw-server-rust#674, #744).
 """
 
 import random
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import List, Tuple
 
@@ -228,16 +229,17 @@ def test_inputs_not_mutated():
     assert [(e.timestamp, e.duration) for e in events1 + events2] == before
 
 
-def test_nested_data_not_shared():
+@pytest.mark.parametrize("extra", [{}, {"meta": {"k": "v"}}])
+def test_nested_data_not_shared(extra):
     e1 = Event(
         timestamp=NOW + 2 * SEC,
         duration=1 * SEC,
-        data={"app": "a", "tags": ["x"], "meta": {"k": "v"}},
+        data={"app": "a", "tags": ["x"], **deepcopy(extra)},
     )
     e2 = Event(
         timestamp=NOW,
         duration=10 * SEC,
-        data={"app": "b", "tags": ["y"], "meta": {"k": "v"}},
+        data={"app": "b", "tags": ["y"], **deepcopy(extra)},
     )
 
     result = union_no_overlap([e1], [e2])
@@ -246,11 +248,11 @@ def test_nested_data_not_shared():
     assert len(b_parts) == 2
 
     b_parts[0].data["tags"].append("mutated")
-    b_parts[0].data["meta"]["k"] = "mutated"
-    assert b_parts[1].data["tags"] == ["y"]
-    assert b_parts[1].data["meta"]["k"] == "v"
-    assert e2.data["tags"] == ["y"]
-    assert e2.data["meta"]["k"] == "v"
+    if extra:
+        b_parts[0].data["meta"]["k"] = "mutated"
+    expected = {"app": "b", "tags": ["y"], **extra}
+    assert b_parts[1].data == expected
+    assert e2.data == expected
 
 
 def test_random_inputs_keep_union_invariants():
