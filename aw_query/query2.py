@@ -46,7 +46,7 @@ class QInteger(QToken):
 
     @staticmethod
     def parse(string: str, namespace: dict) -> QToken:
-        return QInteger(int(string))
+        return QInteger(float(string) if "." in string else int(string))
 
     @staticmethod
     def check(string: str):
@@ -56,6 +56,11 @@ class QInteger(QToken):
             end += 1
         if end == start:
             return "", string
+        # A decimal number, written as in aw-server-rust: "2.5" or "2."
+        if string.startswith(".", end):
+            end += 1
+            while end < len(string) and string[end].isdigit():
+                end += 1
         return string[:end], string[end:]
 
 

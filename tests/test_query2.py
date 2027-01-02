@@ -114,6 +114,27 @@ def test_query2_rejects_invalid_negative_integer_literals(literal):
         query("test", f"RETURN = {literal};", start, start, mock_ds)
 
 
+@pytest.mark.parametrize(
+    "literal, expected", [("2.5", 2.5), ("-0.5", -0.5), ("2.", 2.0), ("2", 2)]
+)
+def test_query2_decimal_numbers(literal, expected):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    code = f'RETURN = [{literal}, {{"a": {literal}}}, flood([], {literal})];'
+    if expected < 0:
+        code = f'RETURN = [{literal}, {{"a": {literal}}}, []];'
+    result = query("test", code, start, start, mock_ds)
+    assert result == [expected, {"a": expected}, []]
+    # limit_events and others need an int, so whole numbers stay one
+    assert type(result[0]) is type(expected)
+
+
+@pytest.mark.parametrize("literal", [".5", "1.2.3", "-.5", "1. 5"])
+def test_query2_rejects_invalid_decimal_numbers(literal):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(QueryParseException):
+        query("test", f"RETURN = {literal};", start, start, mock_ds)
+
+
 def test_query2_categorize_negative_priority():
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     datastore = param_datastore_objects()[0]
